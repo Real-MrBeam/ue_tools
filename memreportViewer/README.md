@@ -7,6 +7,8 @@ Use it to answer "why did the texture pool grow?" without reading memreport text
 
 ![image](../readme/poolview.gif)
 
+> **Built with AI.** Most of this tool's code was written with an AI assistant, directed and reviewed by me. If that is something you would rather avoid, this is your heads-up before you use it.
+
 ## Requirements
 - Python 3.10 or newer, with tkinter. The python.org Windows installer includes tkinter by default.
 - No other packages.
