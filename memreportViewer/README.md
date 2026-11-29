@@ -1,7 +1,7 @@
 # Memreport Viewer - Texture Pool
 ### UE 5
 
-A desktop viewer for Unreal Engine `memreport -full` captures. It finds every memreport in a folder, charts resident texture memory for each capture, and lets you step between captures to see which textures were added, removed, grew or shrank since the previous one.
+A viewer for Unreal Engine `memreport -full` captures. It finds every memreport in a folder, charts how much texture memory each one used, and lets you step between them to see which textures came in, dropped out, grew or shrank.
 
 Use it to answer "why did the texture pool grow?" without reading memreport text files by hand.
 
@@ -16,12 +16,12 @@ Use it to answer "why did the texture pool grow?" without reading memreport text
 ## Install
 Copy `poolview.bat`, `poolview.py` and `pooldump.py` into `<YourProject>/Content/Python/memreportViewer`. Keep the three files together.
 
-From there the viewer finds your project's `Saved/Profiling/MemReports` folder on its own. It works from any folder three levels below the project root, and you can always point it somewhere else.
+From there it finds your project's `Saved/Profiling/MemReports` folder on its own. Any folder three levels below the project root works, and you can always point it somewhere else.
 
 ## Capturing memreports
-1. Run your game or PIE session.
+1. Run your game, or play in editor.
 2. Open the console and run `memreport -full`.
-3. The report is written to `Saved/Profiling/MemReports`.
+3. The report lands in `Saved/Profiling/MemReports`.
 
 Take one capture before and one after the change you want to measure.
 
