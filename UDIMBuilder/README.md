@@ -7,7 +7,7 @@ It validates the source PNGs, previews the tile layout before anything is genera
 
 ![image](../readme/udimBuilder.png)
 
-> **Built with AI.** Most of this tool's code was written with an AI assistant. If that is something you would rather avoid, this is your heads-up before you use it.
+> Most of this tool's code was written with an AI assistant. If that is something you would rather avoid, this is your heads-up before you use it.
 
 ## Requirements
 - Python 3 on `PATH`, with PySide6 for the UI and P4Python for the Perforce integration.
