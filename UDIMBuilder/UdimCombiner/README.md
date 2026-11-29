@@ -1,18 +1,16 @@
 # UDIM Builder
 
-UDIM Builder validates source textures, previews their final tile layout, generates the Unreal-facing PNG files, and writes a manifest the Unreal editor importer reads.
+UDIM Builder checks your source textures, shows how the tiles will be laid out, builds the PNGs Unreal uses, and leaves a build file for the Unreal importer.
 
 ## Setup
 
-Install Python and make sure `python` is on `PATH`, then run `UdimCombiner.bat`. It installs PySide6 and P4Python if they are missing. To install them yourself:
+Install Python, make sure `python` is on `PATH`, then run `UdimCombiner.bat`. It installs PySide6 and P4Python if they are missing. To install them yourself:
 
 ```text
 python -m pip install -r requirements.txt
 ```
 
-You can also open it from Unreal with `Tools > UDIM Tools > Open UDIM Builder`.
-
-The first Unreal action that needs the builder asks you to locate `UdimCombiner.bat`, and saves the path in the project's `Saved/Config/Python/UDIMSettings.ini`. If `python` is not on `PATH`, add `UDIMPythonExecutable` to the same file:
+You can also open it from Unreal with `Tools > UDIM Tools > Open UDIM Builder`. Unreal asks you to point it at `UdimCombiner.bat` once, then remembers it in the project's `Saved/Config/Python/UDIMSettings.ini`. If `python` is not on `PATH`, add `UDIMPythonExecutable` to the same file:
 
 ```ini
 [Settings]
@@ -22,53 +20,53 @@ UDIMPythonExecutable=C:\Path\To\python.exe
 
 ## Workflow
 
-1. Select a texture set in the left panel. Green means ready, amber is a warning, red blocks the build.
-2. Review the Color, Normal and ORS thumbnails in their final UDIM positions.
-3. Resolve any blocking validation errors.
-4. Generate the selected set.
-5. In Unreal, use `Tools > UDIM Tools > Import Latest UDIM Build`.
+1. Pick a texture set on the left. Green means ready, amber is a warning, red stops the build.
+2. Check the Color, Normal and ORS thumbnails in their final UDIM positions.
+3. Fix anything shown in red.
+4. Generate the set.
+5. In Unreal, run `Tools > UDIM Tools > Import Latest UDIM Build`.
 
-`Build and Import UDIMs` does steps 4 and 5 for every set. Failed sets are skipped, and the rest still import.
+`Build and Import UDIMs` does steps 4 and 5 for every set. Sets that fail are skipped, and the rest still import.
 
 ## Working with tiles
 
-- **New / Edit** manage a set's paths and its Unreal importer settings, so you never have to edit the config by hand. For a new set, choosing the source folder scans it recursively and adds one tile per `T_<name>_C.png`, `_N.png` and `_ORS.png` group, in alphabetical order.
-- **Drag a thumbnail** onto another tile to move it to that UDIM position. Tiles in between shift, and Color, Normal and ORS stay together.
-- **Add tile** picks a PNG from the source folder and adds its whole tile. **Add tile by name** creates a tile before its maps exist; it fails validation until they do, or until it is marked deprecated.
-- **Edit tile** swaps in a different source PNG, **Remove tile** takes it out. Removing a tile does not delete any PNGs.
-- **Mark deprecated** uses the placeholder PNGs in `Resources` for that tile instead of its source maps.
-- **Double-click** a thumbnail to open that PNG in your image editor. The first use asks which editor to use and remembers it. Right-click for `Open in default app (no checkout)`.
-- **Resolution audit** outlines each thumbnail with Unreal's source-resolution audit colour, based on the larger dimension, and shows its pixel size.
+- **New / Edit** set up a set's folders and its Unreal settings, so you never edit a config by hand. For a new set, picking the source folder finds every `T_<name>_C.png`, `_N.png` and `_ORS.png` group and adds one tile each, in alphabetical order.
+- **Drag a thumbnail** onto another tile to move it there. Tiles in between shift along, and Color, Normal and ORS move together.
+- **Add tile** adds a tile from a PNG you pick. **Add tile by name** adds one before its maps exist, and it stays red until they do.
+- **Edit tile** swaps in a different source PNG. **Remove tile** takes the tile out without deleting any PNGs.
+- **Mark deprecated** swaps in the placeholder PNGs from `Resources` for that tile.
+- **Double-click** a thumbnail to open that PNG in your image editor, or right-click for `Open in default app (no checkout)`.
+- **Resolution audit** outlines each thumbnail in Unreal's audit colour for its size, and shows its pixel size.
 
-Edits are a draft until you press `Save tile changes`; `Revert` discards it. Generating with unsaved changes warns instead of building, and generated PNGs only change when you run Generate.
+Your changes are a draft until you press `Save tile changes`, and `Revert` throws them away. Generating with unsaved changes warns instead of building, and the generated PNGs only change when you press Generate.
 
-`Remove` in the left panel moves a set's config to `Configs/Unused`, which takes it out of the list and out of headless builds. Source and generated textures are left alone.
+`Remove` on the left moves a set out of the list and out of command-line builds. Your textures stay where they are.
 
-## Validation
+## What blocks a build
 
-For each channel, the first tile (UDIM 1001) sets the required 8- or 16-bit PNG depth, and a different depth later in that channel blocks the build.
+In each channel, the first tile (UDIM 1001) sets whether that channel is 8-bit or 16-bit. A later tile at a different depth stops the build.
 
-Source PNGs are copied without touching their pixels or metadata, so sRGB tags never block a build. On import, the Color asset is saved with sRGB enabled, and Normal and ORS with sRGB disabled.
+Source PNGs are copied as they are, so an sRGB tag never stops a build. On import, Color is saved with sRGB on, Normal and ORS with sRGB off.
 
-The generator leaves legacy files alone, and warns when a stray tile could join one of the active UDIM assets during import.
+Older files in the output folder are left alone. You get a warning when a stray tile could end up in one of the UDIM assets.
 
 ## Perforce
 
-The builder checks out the files it needs and syncs sources before a build. It never submits, reverts or moves changelists.
+The builder syncs your sources before a build and checks out what it needs to change. It never submits or reverts anything.
 
-- **Sources** are synced before generating. Your own checkouts are used as they are. The build stops if a source is checked out by someone else, has local edits without a checkout, or is not tracked.
-- **Configs** are checked out when you edit or remove a set. A checkout by another user blocks the edit and names the owner.
-- **Build manifests** are local files under `Saved/` and are never checked out.
+- **Sources** are synced before generating. Files you have checked out are used as they are. The build stops if someone else has a source checked out, if it has been changed without a checkout, or if it is not in Perforce.
+- **Configs** are checked out when you edit or remove a set. If someone else has it checked out, the edit is blocked and you are told who has it.
+- **Build files** stay local and are never checked out.
 
-Turn sync off only when you mean to build from the files you have locally; that does not check them against the depot. Perforce cannot see another artist's unsaved work unless they have the file checked out.
+Turn sync off only when you want to build from the files you have right now. That does not check them against the server, and Perforce cannot see another artist's unsaved work.
 
 ## Config files
 
-Active texture-set files live in `Configs/`, archived ones in `Configs/Unused/`. Source and output folders are relative to `Configs/`. The latest manifest is `Saved/UDIMBuildManifest.json`, which is where the Unreal importer looks.
+Sets live in `Configs/`, removed ones in `Configs/Unused/`. Their source and output folders are relative to `Configs/`. The newest build file is `Saved/UDIMBuildManifest.json`, which is what the Unreal importer reads.
 
-The ordered texture names live in the `#textures_start` / `#textures_end` section. Deprecated tiles are listed in an optional `#deprecated_tiles: TileName, AnotherTile` directive; configs without it work unchanged.
+Tile names are listed between `#textures_start` and `#textures_end`. Deprecated tiles are listed on an optional `#deprecated_tiles: TileName, AnotherTile` line, and older configs without that line still work.
 
-The Unreal importer reads these directives, which do not affect generated PNG names or their output folder:
+These lines tell the Unreal importer where the assets go and what to call them. They do not change the generated PNG names or their folder:
 
 ```text
 #unreal_destination_path: /Game/Environment/Foliage/Water/_UDIM
@@ -77,19 +75,19 @@ The Unreal importer reads these directives, which do not affect generated PNG na
 #unreal_asset_ORS: T_Water_UDIM_ORS
 ```
 
-Asset names are given explicitly because naming is not uniform across sets: one may omit `_UDIM`, another may map the ORS source channel to an `_ORM` asset.
+Asset names are spelled out because naming is not the same across sets: one may leave off `_UDIM`, another may turn an ORS source into an `_ORM` asset.
 
-In the texture-set editor, `Browse...` beside Unreal destination picks a folder inside the project's `Content` directory and writes its `/Game/...` package path. Opened from Unreal, the builder already knows where `Content` is; run standalone, it asks the first time.
+`Browse...` beside Unreal destination picks a folder inside the project's `Content` folder and fills in its `/Game/...` path. Opened from Unreal it already knows where `Content` is; on its own it asks you once.
 
-Deprecated placeholders match the bit depth of the first valid tile in each channel: `Resources/T_Deprecated_C.png`, `_N.png` and `_ORS.png` for 8-bit, the `_16` versions for 16-bit. Keep both in `Resources`.
+Placeholders match the bit depth of the first good tile in each channel: `Resources/T_Deprecated_C.png`, `_N.png` and `_ORS.png` for 8-bit, the `_16` versions for 16-bit. Keep both in `Resources`.
 
 ## Command line
 
 ```text
-python UdimCombiner.py                                 build every config
-python UdimCombiner.py --ui                            open the UI
-python UdimCombiner.py --config WaterTextures.txt      one set
+python UdimCombiner.py                                 build every set
+python UdimCombiner.py --ui                            open the window
+python UdimCombiner.py --config WaterTextures.txt      build one set
 python UdimCombiner.py --config WaterTextures.txt --no-sync
 ```
 
-Bare config names resolve to `Configs/`. A build emits a `[MANIFEST]` line for the Unreal importer, alongside the older `[REIMPORT]` lines.
+Config names without a folder are looked for in `Configs/`. A build prints a `[MANIFEST]` line for the Unreal importer, along with the older `[REIMPORT]` lines.
