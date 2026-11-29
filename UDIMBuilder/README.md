@@ -32,7 +32,7 @@ Run `UdimCombiner.bat`, or from Unreal use **Tools > UDIM Tools > Open UDIM Buil
 
 Each channel takes its required 8- or 16-bit PNG depth from its first tile (UDIM 1001), and a later tile with a different depth blocks the build. Tiles you no longer ship can be marked deprecated, which swaps in the placeholder PNGs from `UdimCombiner/Resources`.
 
-[Full documentation](UdimCombiner/README.md) covers the config contract, the Perforce rules and the command line.
+[Full documentation](UdimCombiner/README.md) covers the config files, the Perforce rules and the command line.
 
 ## Tests
 ```

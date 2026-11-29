@@ -62,7 +62,7 @@ The builder checks out the files it needs and syncs sources before a build. It n
 
 Turn sync off only when you mean to build from the files you have locally; that does not check them against the depot. Perforce cannot see another artist's unsaved work unless they have the file checked out.
 
-## Config contract
+## Config files
 
 Active texture-set files live in `Configs/`, archived ones in `Configs/Unused/`. Source and output folders are relative to `Configs/`. The latest manifest is `Saved/UDIMBuildManifest.json`, which is where the Unreal importer looks.
 
