@@ -1,5 +1,7 @@
 import binascii
 import json
+import os
+import stat
 import struct
 import tempfile
 import types
@@ -10,7 +12,7 @@ from unittest.mock import Mock, patch
 
 import UdimCombiner
 import udim_core
-from udim_core import archive_config, build_plan, checkout_file_for_edit, discover_texture_names, ensure_config_exclusive_open, find_config_files, load_config_fields, reorder_texture_names, run_configs, save_config_fields, source_texture_name, unreal_destination_from_content_folder
+from udim_core import archive_config, build_plan, checkout_file_for_edit, discover_texture_names, ensure_config_exclusive_open, find_config_files, find_unreal_import_listeners, load_config_fields, queue_unreal_import, reorder_texture_names, run_configs, save_config_fields, source_texture_name, unreal_destination_from_content_folder
 
 
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
@@ -66,12 +68,208 @@ def write_deprecated_placeholders(root: Path, bit_depth: int = 8) -> dict[str, P
     return placeholders
 
 
+class PerforceConfigTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name) / "Art"
+        self.tool = self.root / "UdimCombiner"
+        self.tool.mkdir(parents=True)
+        self.config = self.root / ".p4config"
+        self.client = Mock(port="server:1666", user="artist", client="art-client", host="workstation", errors=[], warnings=[])
+        self.client.env.return_value = None
+        self.client.connected.return_value = True
+        self.spec = {"Client": "art-client", "Root": str(self.root), "Host": "workstation", "Update": "2026/11/30", "Stream": "//depot/art-source"}
+        self.client.fetch_client.return_value = self.spec
+        self.client.run_clients.return_value = []
+        self.client.run_where.return_value = [{"depotFile": "//art/UdimCombiner/UdimCombiner.py"}]
+        self.exception = type("FakeP4Exception", (Exception,), {})
+        module = types.ModuleType("P4")
+        module.P4 = lambda: self.client
+        module.P4Exception = self.exception
+        modules = patch.dict("sys.modules", {"P4": module})
+        modules.start()
+        self.addCleanup(modules.stop)
+        environment = patch.dict(os.environ, {"P4CONFIG": ".p4config"})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_missing_config_is_created_in_verified_workspace_root(self) -> None:
+        result = udim_core.ensure_perforce_config(self.tool)
+        self.assertEqual(result.config_path, self.config)
+        self.assertEqual(result.stream, "//depot/art-source")
+        self.assertEqual(result.updated_paths, (self.config,))
+        self.assertEqual(self.config.read_text(), "P4PORT=server:1666\nP4USER=artist\nP4CLIENT=art-client\n")
+        self.assertFalse((self.tool / ".p4config").exists())
+        self.client.disconnect.assert_called_once()
+
+    def test_repair_preserves_comments_other_keys_bom_and_line_endings(self) -> None:
+        self.config.write_bytes(b"\xef\xbb\xbf# My settings\r\nP4IGNORE=.p4ignore\r\nP4CLIENT = old\r\nP4CLIENT=duplicate\r\nP4TICKETS=local-tickets\r\n")
+        udim_core.ensure_perforce_config(self.tool)
+        content = self.config.read_bytes()
+        self.assertTrue(content.startswith(b"\xef\xbb\xbf# My settings\r\nP4IGNORE=.p4ignore\r\n"))
+        self.assertIn(b"P4TICKETS=local-tickets\r\n", content)
+        self.assertEqual(content.count(b"P4CLIENT="), 1)
+        self.assertIn(b"P4CLIENT=art-client\r\n", content)
+        self.assertEqual(udim_core.ensure_perforce_config(self.tool).updated_paths, ())
+        self.assertEqual(self.config.read_bytes(), content)
+
+    def test_nested_override_is_repaired_without_changing_parent_workspace(self) -> None:
+        parent = self.root.parent / ".p4config"
+        parent.write_text("P4CLIENT=other-workspace\n")
+        nested = self.tool / ".p4config"
+        nested.write_text("# nested setting\nP4CLIENT=wrong\nP4IGNORE=local.ignore\n")
+        result = udim_core.ensure_perforce_config(self.tool)
+        self.assertEqual(set(result.updated_paths), {self.config, nested})
+        self.assertIn("P4CLIENT=art-client", nested.read_text())
+        self.assertIn("P4IGNORE=local.ignore", nested.read_text())
+        self.assertEqual(parent.read_text(), "P4CLIENT=other-workspace\n")
+
+    def test_inherited_wrong_workspace_is_replaced_only_with_unique_user_workspace(self) -> None:
+        self.client.client = "dev-client"
+        wrong = {**self.spec, "Root": str(self.root.parent / "Dev")}
+        self.client.fetch_client.side_effect = lambda name: wrong if name == "dev-client" else self.spec
+        self.client.run_clients.return_value = [{"client": "art-client", "Root": str(self.root), "Host": "workstation"}]
+        result = udim_core.ensure_perforce_config(self.tool)
+        self.assertEqual(result.settings["P4CLIENT"], "art-client")
+        self.client.run_clients.assert_called_once_with("-u", "artist")
+
+    def test_explicit_wrong_workspace_is_rejected_without_writing(self) -> None:
+        self.client.fetch_client.return_value = {**self.spec, "Root": str(self.root.parent / "Dev")}
+        with self.assertRaisesRegex(RuntimeError, "does not identify"):
+            udim_core.ensure_perforce_config(self.tool, {"P4CLIENT": "dev-client"})
+        self.assertFalse(self.config.exists())
+        self.client.run_clients.assert_not_called()
+
+    def test_ambiguous_workspace_is_not_guessed(self) -> None:
+        self.client.fetch_client.return_value = {**self.spec, "Root": str(self.root.parent / "Dev")}
+        self.client.run_clients.return_value = [{"client": name, "Root": str(self.root)} for name in ("one", "two")]
+        with self.assertRaisesRegex(RuntimeError, "does not identify"):
+            udim_core.ensure_perforce_config(self.tool)
+        self.assertFalse(self.config.exists())
+
+    def test_unknown_workspace_template_is_not_treated_as_existing_workspace(self) -> None:
+        self.client.fetch_client.return_value = {"Client": "new", "Root": str(self.root)}
+        with self.assertRaises(RuntimeError):
+            udim_core.ensure_perforce_config(self.tool)
+        self.assertFalse(self.config.exists())
+
+    def test_workspace_on_another_host_is_rejected(self) -> None:
+        self.spec["Host"] = "another-computer"
+        with self.assertRaises(RuntimeError):
+            udim_core.ensure_perforce_config(self.tool, {"P4CLIENT": "art-client"})
+        self.assertFalse(self.config.exists())
+
+    def test_alternate_workspace_root_is_supported(self) -> None:
+        self.spec["Root"] = str(self.root.parent / "OtherDrive")
+        self.spec["AltRoots"] = [str(self.root)]
+        self.assertEqual(udim_core.ensure_perforce_config(self.tool).config_path, self.config)
+
+    def test_unmapped_builder_is_rejected_before_writing(self) -> None:
+        self.client.run_where.return_value = [{"depotFile": "//art/UdimCombiner/...", "unmap": ""}]
+        with self.assertRaisesRegex(RuntimeError, "does not map"):
+            udim_core.ensure_perforce_config(self.tool)
+        self.assertFalse(self.config.exists())
+
+    def test_failed_connection_leaves_existing_config_unchanged(self) -> None:
+        self.config.write_text("# Leave this unchanged\n")
+        self.client.connect.side_effect = self.exception("offline")
+        self.client.connected.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "offline"):
+            udim_core.ensure_perforce_config(self.tool)
+        self.assertEqual(self.config.read_text(), "# Leave this unchanged\n")
+
+    def test_readonly_nested_config_prevents_partial_root_repair(self) -> None:
+        nested = self.tool / ".p4config"
+        nested.write_text("P4CLIENT=wrong\n")
+        nested.chmod(stat.S_IREAD)
+        try:
+            with self.assertRaises(PermissionError):
+                udim_core.ensure_perforce_config(self.tool)
+            self.assertFalse(self.config.exists())
+        finally:
+            nested.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+    def test_failed_second_write_restores_root_config(self) -> None:
+        self.config.write_bytes(b"# original root\n")
+        nested = self.tool / ".p4config"
+        nested.write_bytes(b"P4CLIENT=wrong\n")
+        replace = os.replace
+
+        def fail_nested(source, target):
+            if Path(target) == nested:
+                raise OSError("write failed")
+            return replace(source, target)
+
+        with patch.object(udim_core.os, "replace", side_effect=fail_nested):
+            with self.assertRaisesRegex(OSError, "write failed"):
+                udim_core.ensure_perforce_config(self.tool)
+        self.assertEqual(self.config.read_bytes(), b"# original root\n")
+        self.assertEqual(nested.read_bytes(), b"P4CLIENT=wrong\n")
+        self.assertEqual(list(self.root.rglob("*.tmp")), [])
+
+    def test_custom_config_filename_is_respected(self) -> None:
+        with patch.dict(os.environ, {"P4CONFIG": "p4settings.txt"}):
+            result = udim_core.ensure_perforce_config(self.tool)
+        self.assertEqual(result.config_path, self.root / "p4settings.txt")
+
+    def test_config_filename_from_registry_is_respected_when_environment_is_unset(self) -> None:
+        self.client.env.return_value = "p4settings.txt"
+        with patch.dict(os.environ, {"P4CONFIG": ""}):
+            result = udim_core.ensure_perforce_config(self.tool)
+        self.assertEqual(result.config_path, self.root / "p4settings.txt")
+
+    def test_unset_config_filename_defaults_to_dot_p4config(self) -> None:
+        with patch.dict(os.environ, {"P4CONFIG": ""}):
+            result = udim_core.ensure_perforce_config(self.tool)
+            self.assertEqual(os.environ["P4CONFIG"], ".p4config")
+        self.assertEqual(result.config_path, self.config)
+
+    def test_invalid_config_path_or_multiline_input_is_rejected(self) -> None:
+        with patch.dict(os.environ, {"P4CONFIG": "../.p4config"}):
+            with self.assertRaises(ValueError):
+                udim_core.ensure_perforce_config(self.tool)
+        with self.assertRaises(ValueError):
+            udim_core.ensure_perforce_config(self.tool, {"P4CLIENT": "art-client\nP4PASSWD=bad"})
+        self.client.connect.assert_not_called()
+
+    def test_reading_defaults_does_not_connect(self) -> None:
+        self.assertEqual(udim_core.perforce_connection_defaults(self.tool)["P4CLIENT"], "art-client")
+        self.client.connect.assert_not_called()
+        self.assertEqual(self.client.cwd, str(self.tool))
+
+
 class UdimCoreTests(unittest.TestCase):
     def _fake_p4(self, client: Mock, exception_type: type[Exception]):
         module = types.ModuleType("P4")
         module.P4 = lambda: client
         module.P4Exception = exception_type
         return patch.dict("sys.modules", {"P4": module})
+
+    def test_unreal_import_request_targets_only_a_live_editor_for_the_project(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            saved = root / "Saved"
+            saved.mkdir()
+            project = root / "ExampleProject"
+            project.mkdir()
+            instance_id = "a" * 32
+            (saved / f"UDIMImportBridge.{instance_id}.json").write_text(json.dumps({
+                "instance_id": instance_id,
+                "project_dir": str(project),
+                "pid": 1234,
+                "seen_at": 1000.0,
+            }), encoding="utf-8")
+
+            self.assertEqual(find_unreal_import_listeners(saved, root / "Other", now=1001.0), [])
+            self.assertEqual(find_unreal_import_listeners(saved, project, now=1010.0), [])
+            listeners = find_unreal_import_listeners(saved, project, now=1001.0)
+            self.assertEqual(len(listeners), 1)
+            request_id = queue_unreal_import(saved, listeners[0])
+            request = json.loads((saved / f"UDIMImportRequest.{instance_id}.json").read_text(encoding="utf-8"))
+            self.assertEqual(request, {"action": "import_latest_manifest", "request_id": request_id})
+            with self.assertRaises(FileExistsError):
+                queue_unreal_import(saved, listeners[0])
 
     def test_new_config_is_added_as_exclusive_text(self) -> None:
         class FakeP4Exception(Exception):
@@ -276,6 +474,34 @@ class UdimCoreTests(unittest.TestCase):
             self.assertTrue(results[0].success)
             self.assertEqual(client.exception_level, 1)
             self.assertEqual(client.run_sync.call_count, 3)
+
+    def test_first_perforce_sync_configures_environment_before_client_creation(self) -> None:
+        class FakeP4Exception(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = write_config(root, ["Leaf"])
+            write_texture(root, "Leaf")
+            client = Mock()
+            client.connected.return_value = True
+            client.run_fstat.return_value = [{"depotFile": "//art/T_Leaf.png"}]
+            client.run_opened.return_value = []
+            client.run_diff.return_value = []
+            config_at_creation = []
+            module = types.ModuleType("P4")
+
+            def create_client():
+                config_at_creation.append(os.environ.get("P4CONFIG"))
+                return client
+
+            module.P4 = create_client
+            module.P4Exception = FakeP4Exception
+            with patch.dict(os.environ, {"P4CONFIG": ""}), patch.dict("sys.modules", {"P4": module}):
+                results, _ = run_configs([config], sync=True, manifest_path=root / "manifest.json")
+
+            self.assertTrue(results[0].success)
+            self.assertEqual(config_at_creation, [".p4config"])
 
     def test_perforce_sync_restores_tracked_source_missing_locally(self) -> None:
         class FakeP4Exception(Exception):
@@ -549,7 +775,7 @@ class UdimCoreTests(unittest.TestCase):
 
     def test_unreal_destination_from_content_folder_stays_within_project(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            content = Path(temp_dir) / "MyProject" / "Content"
+            content = Path(temp_dir) / "ExampleProject" / "Content"
             destination = content / "Environment" / "Foliage" / "_UDIM"
             destination.mkdir(parents=True)
 
@@ -983,9 +1209,63 @@ class UdimCoreTests(unittest.TestCase):
 
             self.assertTrue(results[0].success)
             self.assertTrue(manifest["success"])
+            self.assertEqual(set(manifest["sets"][0]["unreal_assets"]), {"C", "N", "ORS"})
+            self.assertEqual(set(manifest["sets"][0]["tiles"][0]["channels"]), {"C", "N", "ORS"})
+            self.assertEqual(len(list((root / "output").glob("*.png"))), 3)
             self.assertEqual(manifest["sets"][0]["unreal_assets"]["ORS"], "T_Test_UDIM_ORM")
             self.assertTrue((root / "output" / "T_Test_C.1001.png").exists())
             self.assertFalse((root / "output" / "T_Test.udim-manifest.json").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows read-only deletion behavior")
+    def test_successful_build_cleans_readonly_backups_without_changing_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = write_config(root, ["Leaf"])
+            write_texture(root, "Leaf")
+            source = root / "source" / "T_Leaf_C.png"
+            source.chmod(stat.S_IREAD)
+            original = source.read_bytes()
+            old_output = root / "output" / "T_Test_C.1001.png"
+            write_png(old_output)
+            old_output.chmod(stat.S_IREAD)
+
+            results, _ = run_configs([config], sync=False, manifest_path=root / "manifest.json")
+
+            self.assertTrue(results[0].success)
+            self.assertNotIn("stage_cleanup_failed", [item.code for item in results[0].diagnostics])
+            self.assertFalse(list(root.glob(".Test-udim-*")))
+            self.assertEqual(source.read_bytes(), original)
+            self.assertFalse(source.stat().st_mode & stat.S_IWRITE)
+            self.assertEqual(old_output.read_bytes(), original)
+            self.assertFalse(old_output.stat().st_mode & stat.S_IWRITE)
+
+    def test_stage_cleanup_does_not_change_writable_files_on_permission_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "locked.png"
+            write_png(path)
+            error = PermissionError("file is locked")
+            with patch.object(udim_core.os, "chmod") as chmod:
+                with self.assertRaises(PermissionError) as raised:
+                    udim_core._retry_readonly_stage_cleanup(os.unlink, path, (type(error), error, None))
+                self.assertIs(raised.exception, error)
+                chmod.assert_not_called()
+            self.assertTrue(path.exists())
+
+    def test_stage_cleanup_retry_failure_is_not_suppressed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "locked.png"
+            write_png(path)
+            path.chmod(stat.S_IREAD)
+            error = PermissionError("file is locked")
+            try:
+                with patch.object(udim_core.os, "unlink", side_effect=error) as unlink:
+                    with self.assertRaises(PermissionError) as raised:
+                        udim_core._retry_readonly_stage_cleanup(unlink, path, (type(error), error, None))
+                    self.assertIs(raised.exception, error)
+                    unlink.assert_called_once_with(path)
+                self.assertTrue(path.exists())
+            finally:
+                path.chmod(stat.S_IREAD | stat.S_IWRITE)
 
     def test_stage_cleanup_failure_is_reported_without_marking_generated_tiles_failed(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1054,14 +1334,107 @@ class UdimCoreTests(unittest.TestCase):
             config = write_config(root, ["Leaf"])
             write_texture(root, "Leaf")
             output = root / "output"
-            write_png(output / "T_Test_SIL.1002.png")
+            write_png(output / "T_Test_ORS.1002.png")
             write_png(output / "T_OldSet_C.1002.png")
             write_png(output / "T_Test_C.1002.png")
 
             plan = build_plan(config)
 
-            self.assertEqual([path.name for path in plan.unmanaged_outputs], ["T_Test_C.1002.png"])
+            self.assertEqual(sorted(path.name for path in plan.unmanaged_outputs), ["T_Test_C.1002.png", "T_Test_ORS.1002.png"])
             self.assertEqual([item.code for item in plan.diagnostics], ["unmanaged_outputs"])
+
+    def test_successful_build_deletes_only_this_sets_leftovers(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = write_config(root, ["Leaf"])
+            write_texture(root, "Leaf")
+            output = root / "output"
+            leftovers = [output / f"T_Test_{channel}.1002.png" for channel in udim_core.BUILD_CHANNELS]
+            for path in leftovers:
+                write_png(path)
+                path.chmod(stat.S_IREAD)
+            protected = [output / "T_Other_C.1002.png", output / "T_Test_C.png", output / "notes.png",
+                         output / "nested" / "T_Test_C.1002.png", root / "source" / "T_Leaf_C.png"]
+            for path in protected[:-1]:
+                write_png(path)
+            before = {path: path.read_bytes() for path in protected}
+            result, manifest = run_configs([config], sync=False, manifest_path=root / "manifest.json")
+            self.assertTrue(result[0].success)
+            self.assertTrue(all(not path.exists() for path in leftovers))
+            self.assertEqual({path: path.read_bytes() for path in protected}, before)
+            self.assertFalse(result[0].plan.unmanaged_outputs)
+            self.assertNotIn("unmanaged_outputs", [item.code for item in result[0].diagnostics])
+            self.assertIn("leftovers_removed", [item.code for item in result[0].diagnostics])
+            self.assertEqual(json.loads(manifest.read_text())["sets"][0]["unmanaged_outputs"], [])
+
+    def test_failed_build_keeps_leftovers(self) -> None:
+        for failure in ("validation", "copy", "install"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                config = write_config(root, ["Leaf"])
+                write_texture(root, "Leaf", missing={"N"} if failure == "validation" else None)
+                leftover = root / "output" / "T_Test_C.1002.png"
+                write_png(leftover)
+                original = leftover.read_bytes()
+                plan = build_plan(config)
+                real_replace = os.replace
+
+                def replace(source, target):
+                    if Path(source).name == "T_Test_N.1001.png":
+                        raise OSError("install denied")
+                    return real_replace(source, target)
+
+                if failure == "copy":
+                    with patch.object(udim_core.shutil, "copy2", side_effect=OSError("copy denied")):
+                        result = udim_core.execute_plan(plan)
+                elif failure == "install":
+                    with patch.object(udim_core.os, "replace", side_effect=replace):
+                        result = udim_core.execute_plan(plan)
+                else:
+                    result = udim_core.execute_plan(plan)
+                self.assertFalse(result.success)
+                self.assertEqual(leftover.read_bytes(), original)
+
+    def test_locked_leftover_warns_without_rolling_back_successful_build(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = write_config(root, ["Leaf"])
+            write_texture(root, "Leaf")
+            leftover = root / "output" / "T_Test_C.1002.png"
+            write_png(leftover)
+            real_unlink = Path.unlink
+
+            def unlink(path, *args, **kwargs):
+                if path == leftover:
+                    raise PermissionError("file is locked")
+                return real_unlink(path, *args, **kwargs)
+
+            with patch.object(Path, "unlink", unlink):
+                result = udim_core.execute_plan(build_plan(config))
+            self.assertTrue(result.success)
+            self.assertTrue(leftover.exists())
+            self.assertTrue((root / "output" / "T_Test_C.1001.png").exists())
+            self.assertIn("leftover_cleanup_failed", [item.code for item in result.diagnostics])
+            self.assertEqual(result.plan.unmanaged_outputs, [leftover])
+
+    def test_cleanup_refuses_sources_expected_outputs_and_outside_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = write_config(root, ["Leaf"])
+            write_texture(root, "Leaf")
+            plan = build_plan(config)
+            outside = root / "T_Test_C.1002.png"
+            expected = root / "output" / "T_Test_C.1001.png"
+            source = root / "output" / "T_Test_C.1003.png"
+            wrong_set = root / "output" / "T_Other_C.1002.png"
+            for path in (outside, expected, source, wrong_set):
+                write_png(path)
+            plan.tiles[0].original_sources["C"] = source
+            plan.unmanaged_outputs = [outside, expected, source, wrong_set]
+            diagnostics = []
+            udim_core._cleanup_leftover_outputs(plan, diagnostics)
+            self.assertTrue(all(path.exists() for path in (outside, expected, source, wrong_set)))
+            self.assertEqual([item.code for item in diagnostics], ["leftover_cleanup_failed"] * 4)
 
     def test_validation_failure_does_not_create_output(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

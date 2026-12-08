@@ -1,61 +1,62 @@
-# UDIM Builder
+# UDIM Builder artist guide
 
-UDIM Builder checks your source textures, shows how the tiles will be laid out, builds the PNGs Unreal uses, and leaves a build file for the Unreal importer.
+Run `UdimCombiner.bat` to preview, arrange and generate Color, Normal and ORS UDIM tiles. Missing UI and Perforce requirements install automatically. [Unreal setup](../README.md) is optional for building files.
 
-## Setup
+## Sets and tiles
 
-Install Python, make sure `python` is on `PATH`, then run `UdimCombiner.bat`. It installs PySide6 and P4Python if they are missing. To install them yourself:
+- **New / Edit:** choose the source and output folders. A new source folder is scanned recursively for `T_<name>_C.png`, `_N.png` and `_ORS.png` groups.
+- **Unreal settings:** destination and asset names are used by the importer. They do not change output filenames. Browse selects a folder inside your project's Content directory.
+- **Drag thumbnails:** move a tile to another UDIM position. Its three maps move together.
+- **Add tile:** browse from the source folder and select any of its three maps. **Add tile by name** creates an entry before the PNGs exist.
+- **Edit tile / Remove tile:** replace the selected source group or remove it from this set. Original PNGs are kept.
+- **Save tile changes:** saves the order and tags to the set's config. Generate warns if changes are unsaved. **Revert** discards the draft.
+- **Remove** in the set list archives an internal config under `Configs/Unused`. Reconcile that move in Perforce.
+
+Thumbnails preload in the background. Use **Refresh** after changing PNGs externally. Double-click to open the source in your chosen image editor; right-click also offers **Open source folder**, viewing in the default app and changing the editor.
+
+## Validation and deprecated tiles
+
+Green sets are ready, amber sets have warnings and red sets have blocking errors. Each channel uses its first valid, non-deprecated tile as the 8- or 16-bit reference. A mismatched tile is named in validation and blocks generation.
+
+**Resolution audit** colors thumbnails by their source resolution and shows dimensions. It does not read Unreal's maximum-size or platform settings.
+
+Mark an unused tile **deprecated** to preserve its UDIM position. The preview retains the original texture with pink stripes; generation substitutes that channel's placeholder. Keep all six PNGs in Resources:
+
+- `T_Deprecated_C.png`, `T_Deprecated_N.png`, `T_Deprecated_ORS.png`
+- `T_Deprecated_C_16.png`, `T_Deprecated_N_16.png`, `T_Deprecated_ORS_16.png`
+
+The placeholder matches the reference depth for each channel. An entirely deprecated set uses 8-bit placeholders.
+
+## Generate and import
+
+Generation copies PNGs without altering source pixels or metadata. After a successful build, leftover generated tiles matching this set's output names are deleted automatically. Unrelated files are kept. Cleanup failures are reported without hiding a successful build.
+
+The tool stages changes and rollback backups in temporary `.<set>-udim-*` folders beside the output directory. Read-only backups are cleaned up automatically. If rollback cannot restore an output, its backup is preserved and the warning names the folder; inspect and restore it before deleting that folder.
+
+With Unreal integration installed, open the matching project and use the Builder's import button. The menu also provides **Advanced > Import Latest UDIM Build** and **Advanced > Build and Import ALL UDIMs**. Color imports with sRGB enabled; Normal and ORS use sRGB disabled.
+
+## Working with Perforce
+
+**Perforce setup...** verifies your server, username and art workspace. Use the same values as P4V. The Builder can create or repair the workspace's local Perforce configuration after verifying the connection; it does not store passwords.
+
+When source sync is enabled, your current workspace's checkouts remain untouched and are used for generation. Another workspace's checkout, untracked source or local edits outside Perforce stop the sync and identify the problem. Turning sync off builds current local sources.
+
+Editing a tracked set checks it out and blocks changes if another workspace owns it. New configs are opened for add as exclusive text (`text+l`) when Perforce is connected; otherwise the tool warns that they still need adding. Different sets have separate files so artists can work independently. Source editing through the configured image editor also checks ownership. Viewing through the default app bypasses checkout protection.
+
+Nothing is submitted automatically. Review and reconcile generated outputs in P4V as part of your normal workflow.
+
+## Moving to another project
+
+Keep this folder's scripts, batch files, requirements file and Resources together. Create fresh sets or copy only the configs you need, then update their paths and Unreal destinations. Relative source/output paths are relative to the config file in `Configs`.
+
+Tile order and deprecated tags are shared through `Configs/*.txt`. The current manifest at `Saved/UDIMBuildManifest.json` belongs to your local build and must not be submitted. Exclude Saved, Python caches and temporary staging folders from your package and ignore them in your workspace.
+
+## Command line
 
 ```text
-python -m pip install -r requirements.txt
+python UdimCombiner.py --ui
+python UdimCombiner.py --config ExampleTextures.txt
+python UdimCombiner.py --config ExampleTextures.txt --no-sync
 ```
 
-You can also open it from Unreal with `Tools > UDIM Tools > Open UDIM Builder`. Unreal asks you to point it at `UdimCombiner.bat` once, then remembers it in the project's `Saved/Config/Python/UDIMSettings.ini`. If `python` is not on `PATH`, add `UDIMPythonExecutable` to the same file:
-
-```ini
-[Settings]
-UDIMScriptPath=D:\Art\UdimCombiner\UdimCombiner.bat
-UDIMPythonExecutable=C:\Path\To\python.exe
-```
-
-## Workflow
-
-1. Pick a texture set on the left. Green means ready, amber is a warning, red stops the build.
-2. Check the Color, Normal and ORS thumbnails in their final UDIM positions.
-3. Fix anything shown in red.
-4. Generate the set.
-5. In Unreal, run `Tools > UDIM Tools > Import Latest UDIM Build`.
-
-`Build and Import UDIMs` does steps 4 and 5 for every set. Sets that fail are skipped, and the rest still import.
-
-## Working with tiles
-
-- **New / Edit** set up a set's folders and its Unreal settings, so you never edit a config by hand. For a new set, picking the source folder finds every `T_<name>_C.png`, `_N.png` and `_ORS.png` group and adds one tile each, in alphabetical order.
-- **Drag a thumbnail** onto another tile to move it there. Tiles in between shift along, and Color, Normal and ORS move together.
-- **Add tile** adds a tile from a PNG you pick. **Add tile by name** adds one before its maps exist, and it stays red until they do.
-- **Edit tile** swaps in a different source PNG. **Remove tile** takes the tile out without deleting any PNGs.
-- **Mark deprecated** swaps in the placeholder PNGs from `Resources` for that tile. Keep both the 8-bit and 16-bit placeholders in that folder.
-- **Double-click** a thumbnail to open that PNG in your image editor, or right-click for `Open in default app (no checkout)`.
-- **Resolution audit** outlines each thumbnail in Unreal's audit colour for its size, and shows its pixel size.
-
-Your changes are a draft until you press `Save tile changes`, and `Revert` throws them away. Generating with unsaved changes warns instead of building, and the generated PNGs only change when you press Generate.
-
-`Remove` on the left moves a set out of the list, so builds skip it. Your textures stay where they are.
-
-## What blocks a build
-
-In each channel, the first tile (UDIM 1001) sets whether that channel is 8-bit or 16-bit. A later tile at a different depth stops the build.
-
-Source PNGs are copied as they are, so an sRGB tag never stops a build. On import, Color is saved with sRGB on, Normal and ORS with sRGB off.
-
-Older files in the output folder are left alone. You get a warning when a stray tile could end up in one of the UDIM assets.
-
-## Perforce
-
-The builder syncs your sources before a build and checks out what it needs to change. It never submits or reverts anything.
-
-- **Sources** are synced before generating. Files you have checked out are used as they are. The build stops if someone else has a source checked out, if it has been changed without a checkout, or if it is not in Perforce.
-- **Configs** are checked out when you edit or remove a set. If someone else has it checked out, the edit is blocked and you are told who has it.
-- **Build files** stay local and are never checked out.
-
-Turn sync off only when you want to build from the files you have right now. That does not check them against the server, and Perforce cannot see another artist's unsaved work.
+Without a config argument, the command builds all active configs. Bare config filenames are looked up in Configs. Headless local generation with `--no-sync` uses only Python's standard library.

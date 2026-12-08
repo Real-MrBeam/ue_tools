@@ -1,13 +1,21 @@
 from __future__ import annotations
 
+import faulthandler
+import json
 import os
 import sys
+import time
+import traceback
+from contextlib import redirect_stderr
+from datetime import datetime
+from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QMimeData, QObject, QProcess, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QMimeData, QObject, QProcess, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal, Slot, qInstallMessageHandler
 from PySide6.QtGui import QBrush, QColor, QDesktopServices, QDrag, QIcon, QImageReader, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QAbstractItemView,
     QButtonGroup,
     QCheckBox,
     QDialog,
@@ -20,6 +28,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLayout,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -31,6 +40,8 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
+    QStyle,
+    QStyleOptionButton,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -41,7 +52,10 @@ from PySide6.QtWidgets import (
 from udim_core import (
     ASSET_TOKEN_PATTERN,
     CHANNELS,
+    BUILD_CHANNELS,
+    PREVIEW_CHANNELS,
     CONFIG_DIR,
+    DEFAULT_MANIFEST_PATH,
     SCRIPT_DIR,
     BuildResult,
     SetPlan,
@@ -52,9 +66,13 @@ from udim_core import (
     default_unreal_assets,
     discover_texture_names,
     ensure_config_exclusive_open,
+    ensure_perforce_config,
     find_config_files,
+    find_unreal_import_listeners,
     load_config_fields,
+    perforce_connection_defaults,
     reorder_texture_names,
+    queue_unreal_import,
     run_configs,
     save_config_fields,
     source_texture_name,
@@ -107,6 +125,34 @@ class ThumbnailWorker(QObject):
             self.finished.emit()
 
 
+
+
+class FramedCheckBox(QCheckBox):
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        indicator = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = QColor("#70d5a7" if self.isChecked() else "#ff8585")
+        box = indicator.adjusted(1, 1, -2, -2)
+        painter.setPen(QPen(color, 2))
+        painter.setBrush(QColor("#222831"))
+        painter.drawRoundedRect(box, 3, 3)
+        mark_pen = QPen(color, 3)
+        mark_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        mark_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(mark_pen)
+        if self.isChecked():
+            painter.drawLine(box.left() + 4, box.center().y(), box.left() + 9, box.bottom() - 4)
+            painter.drawLine(box.left() + 9, box.bottom() - 4, box.right() - 3, box.top() + 4)
+        else:
+            painter.drawLine(box.left() + 5, box.top() + 5, box.right() - 5, box.bottom() - 5)
+            painter.drawLine(box.left() + 5, box.bottom() - 5, box.right() - 5, box.top() + 5)
+        painter.end()
+
+
 class TileButton(QToolButton):
     tile_moved = Signal(int, int)
     edit_source_requested = Signal(object)
@@ -116,12 +162,14 @@ class TileButton(QToolButton):
 
     def __init__(
         self, tile: TilePlan, channel: str, thumbnail: QPixmap | None = None,
-        editable: bool = True, show_resolution: bool = False, parent: QWidget | None = None,
+        editable: bool = True, show_resolution: bool = False,
+        bit_depth_badge: tuple[str, str] | None = None, parent: QWidget | None = None,
     ):
         super().__init__(parent)
         self.tile = tile
         self.channel = channel
         self.editable = editable
+        self.bit_depth_badge = bit_depth_badge
         self._drag_start = None
         self.setAcceptDrops(editable)
         if editable:
@@ -161,12 +209,35 @@ class TileButton(QToolButton):
         if pixmap.isNull():
             self.setProperty("tileState", "missing")
             return
-        if self.tile.deprecated:
+        if self.tile.deprecated or self.bit_depth_badge:
             pixmap = pixmap.copy()
             painter = QPainter(pixmap)
-            painter.setPen(QPen(QColor("#ff79b8"), 4))
-            for x in range(-pixmap.height(), pixmap.width() + pixmap.height(), 18):
-                painter.drawLine(x, 0, x + pixmap.height(), pixmap.height())
+            if self.tile.deprecated:
+                painter.setPen(QPen(QColor("#ff79b8"), 4))
+                for x in range(-pixmap.height(), pixmap.width() + pixmap.height(), 18):
+                    painter.drawLine(x, 0, x + pixmap.height(), pixmap.height())
+            if self.bit_depth_badge:
+                label, color = self.bit_depth_badge
+                font = painter.font()
+                font.setBold(True)
+                font.setPixelSize(16)
+                painter.setFont(font)
+                lines = label.splitlines()
+                while (
+                    max(painter.fontMetrics().horizontalAdvance(line) for line in lines) > pixmap.width() - 4
+                    or painter.fontMetrics().height() * len(lines) > pixmap.height() - 4
+                ) and font.pixelSize() > 12:
+                    font.setPixelSize(font.pixelSize() - 1)
+                    painter.setFont(font)
+                line_height = painter.fontMetrics().height()
+                top = (pixmap.height() - line_height * len(lines)) // 2
+                for index, line in enumerate(lines):
+                    y = top + index * line_height
+                    painter.setPen(QColor(0, 0, 0, 240))
+                    for dx, dy in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
+                        painter.drawText(dx, y + dy, pixmap.width(), line_height, Qt.AlignCenter, line)
+                    painter.setPen(QColor(color))
+                    painter.drawText(0, y, pixmap.width(), line_height, Qt.AlignCenter, line)
             painter.end()
         self.setIcon(QIcon(pixmap))
         self.setProperty("tileState", "deprecated" if self.tile.deprecated else "ready")
@@ -176,12 +247,15 @@ class TileButton(QToolButton):
 
     def _tooltip(self) -> str:
         source = self.tile.original_source(self.channel)
-        target = self.tile.targets[self.channel]
+        target = self.tile.targets.get(self.channel)
         info = self.tile.original_info(self.channel)
-        lines = [f"UDIM {self.tile.udim}", self.tile.texture_name, f"Original source: {source or 'Missing'}", f"Output: {target}"]
+        lines = [f"UDIM {self.tile.udim}", self.tile.texture_name, f"Original source: {source or 'Missing'}"]
+        lines.append(f"Output: {target}" if target else "No output configured.")
         if info:
             lines.append(f"{info.width} x {info.height}, {info.bit_depth}-bit, color type {info.color_type}")
-        if self.tile.deprecated:
+        if self.bit_depth_badge and self.bit_depth_badge[0].endswith("REF"):
+            lines.append(f"First valid {self.channel} source; sets this channel's bit depth.")
+        if self.tile.deprecated and self.channel in BUILD_CHANNELS:
             lines.append(f"Deprecated: generated channel uses {self.tile.sources[self.channel]}.")
         if source and source.is_file():
             lines.append("Double-click to edit this source PNG; right-click for more options.")
@@ -196,19 +270,27 @@ class TileButton(QToolButton):
         self._drag_start = None
         source = self.tile.original_source(self.channel)
         if not source or not source.is_file():
-            QMessageBox.information(self, "Source texture unavailable", "This tile has no source PNG for the selected channel.")
+            message = "This tile has no source PNG for the selected channel."
+            QMessageBox.information(self, "Source texture unavailable", message)
         else:
             self.edit_source_requested.emit(source)
         event.accept()
 
     def contextMenuEvent(self, event) -> None:
         source = self.tile.original_source(self.channel)
-        if not source or not source.is_file():
-            super().contextMenuEvent(event)
-            return
+        source_exists = bool(source and source.is_file())
+        source_folder = next(
+            (path.parent for channel in (self.channel, *CHANNELS)
+             if (path := self.tile.original_source(channel)) and path.parent.is_dir()),
+            None,
+        )
         menu = QMenu(self)
         edit_action = menu.addAction("Edit in image editor")
+        edit_action.setEnabled(source_exists)
         default_action = menu.addAction("Open in default app (no checkout)")
+        default_action.setEnabled(source_exists)
+        folder_action = menu.addAction("Open source folder")
+        folder_action.setEnabled(source_folder is not None)
         menu.addSeparator()
         choose_action = menu.addAction("Choose image editor...")
         chosen = menu.exec(event.globalPos())
@@ -216,6 +298,9 @@ class TileButton(QToolButton):
             self.edit_source_requested.emit(source)
         elif chosen == default_action:
             self.open_default_requested.emit(source)
+        elif chosen == folder_action:
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(source_folder))):
+                QMessageBox.warning(self, "Could not open source folder", str(source_folder))
         elif chosen == choose_action:
             self.choose_editor_requested.emit()
 
@@ -381,7 +466,7 @@ class ConfigEditorDialog(QDialog):
     def update_default_asset_names(self, name: str) -> None:
         previous = getattr(self, "_default_names", {})
         current = default_unreal_assets(name or "Unnamed")
-        for channel in CHANNELS:
+        for channel in BUILD_CHANNELS:
             field = self.inputs[f"unreal_asset_{channel}"]
             if not field.text() or field.text() == previous.get(channel):
                 field.setText(current[channel])
@@ -501,6 +586,51 @@ class ConfigEditorDialog(QDialog):
         self.accept()
 
 
+class PerforceSetupDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Perforce connection setup")
+        self.resize(560, 230)
+        self.config_result = None
+        layout = QVBoxLayout(self)
+        explanation = QLabel(
+            "Use the server, username and Art-source workspace shown in P4V. "
+            "The Builder verifies the workspace and saves its local config in the workspace root."
+        )
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+        defaults = perforce_connection_defaults()
+        form = QFormLayout()
+        self.inputs = {}
+        for key, label in (("P4PORT", "Server"), ("P4USER", "Username"), ("P4CLIENT", "Workspace")):
+            field = QLineEdit(defaults.get(key, ""))
+            self.inputs[key] = field
+            form.addRow(label, field)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Verify and save")
+        buttons.accepted.connect(self.save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    @Slot()
+    def save(self) -> None:
+        error = None
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.config_result = ensure_perforce_config(
+                settings={key: field.text().strip() for key, field in self.inputs.items()},
+            )
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            error = str(exc)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if error:
+            QMessageBox.warning(self, "Perforce setup needs attention", error)
+            return
+        self.accept()
+
+
 class UdimBuilderWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -524,11 +654,17 @@ class UdimBuilderWindow(QMainWindow):
         self.thumbnail_pending: set[str] = set()
         self.visible_thumbnail_buttons: dict[str, list[TileButton]] = {}
         self.closing = False
-        self.editor_settings = QSettings("Off Leash Interactive", "UDIM Builder")
+        self.pending_import_id: str | None = None
+        self.import_requested_at = 0.0
+        self.import_poll_timer = QTimer(self)
+        self.import_poll_timer.setInterval(500)
+        self.import_poll_timer.timeout.connect(self.poll_unreal_import)
+        self.editor_settings = QSettings("UDIM Builder", "Portable Builder")
 
         self._build_ui()
         self._apply_style()
         self.refresh_plans()
+        QTimer.singleShot(0, self.check_perforce_setup)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -549,7 +685,8 @@ class UdimBuilderWindow(QMainWindow):
         top_layout.addLayout(title_block)
         top_layout.addStretch()
 
-        self.sync_checkbox = QCheckBox("Update source PNGs from Perforce when generating")
+        self.sync_checkbox = FramedCheckBox("Update source PNGs from Perforce when generating")
+        self.sync_checkbox.setObjectName("syncCheckbox")
         self.sync_checkbox.setChecked(True)
         self.sync_checkbox.setToolTip(
             "Before Generate selected set, check source PNGs and sync them from Perforce. "
@@ -569,6 +706,11 @@ class UdimBuilderWindow(QMainWindow):
         self.generate_button.setObjectName("primaryButton")
         self.generate_button.clicked.connect(self.generate_selected)
         top_layout.addWidget(self.generate_button)
+        self.import_button = QPushButton("Import latest build")
+        self.import_button.setObjectName("primaryButton")
+        self.import_button.setToolTip("Import the latest generated UDIM set into the running Unreal Editor.")
+        self.import_button.clicked.connect(self.import_latest_build)
+        top_layout.addWidget(self.import_button)
         outer.addWidget(top_bar)
 
         splitter = QSplitter(Qt.Horizontal)
@@ -600,6 +742,16 @@ class UdimBuilderWindow(QMainWindow):
         self.open_config_button = QPushButton("Open another config...")
         self.open_config_button.clicked.connect(self.open_config)
         side_layout.addWidget(self.open_config_button)
+        self.perforce_setup_button = QPushButton("Perforce setup...")
+        self.perforce_setup_button.clicked.connect(self.open_perforce_setup)
+        side_layout.addWidget(self.perforce_setup_button)
+        self.perforce_connection_label = QLabel("Checking Perforce workspace...")
+        self.perforce_connection_label.setObjectName("perforceConnection")
+        self.perforce_connection_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.perforce_connection_label.setWordWrap(True)
+        self.perforce_connection_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.perforce_connection_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        side_layout.addWidget(self.perforce_connection_label)
         splitter.addWidget(side_panel)
 
         workspace = QWidget()
@@ -628,10 +780,11 @@ class UdimBuilderWindow(QMainWindow):
         channel_row.addWidget(channel_label)
         self.channel_group = QButtonGroup(self)
         self.channel_group.setExclusive(True)
-        for channel in CHANNELS:
+        for channel in PREVIEW_CHANNELS:
             button = QPushButton("Color" if channel == "C" else channel)
             button.setCheckable(True)
             button.setProperty("channelButton", True)
+            button.setProperty("previewChannel", channel)
             button.clicked.connect(lambda checked=False, value=channel: self.set_channel(value))
             self.channel_group.addButton(button)
             channel_row.addWidget(button)
@@ -691,6 +844,7 @@ class UdimBuilderWindow(QMainWindow):
         self.preview_scroll.setObjectName("preview")
         self.preview_content = QWidget()
         self.preview_grid = QGridLayout(self.preview_content)
+        self.preview_grid.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
         self.preview_grid.setContentsMargins(12, 12, 12, 12)
         self.preview_grid.setHorizontalSpacing(7)
         self.preview_grid.setVerticalSpacing(7)
@@ -710,6 +864,8 @@ class UdimBuilderWindow(QMainWindow):
         self.diagnostics_tree = QTreeWidget()
         self.diagnostics_tree.setHeaderLabels(["Level", "Tile", "Message"])
         self.diagnostics_tree.setRootIsDecorated(False)
+        self.diagnostics_tree.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.diagnostics_tree.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.diagnostics_tree.setMaximumHeight(158)
         self.diagnostics_tree.setColumnWidth(0, 78)
         self.diagnostics_tree.setColumnWidth(1, 150)
@@ -727,11 +883,21 @@ class UdimBuilderWindow(QMainWindow):
         self.setStyleSheet(
             """
             QMainWindow, QWidget { background: #171b21; color: #e9eef4; font-family: 'Segoe UI'; font-size: 13px; }
+            QMenu { background: #222831; border: 1px solid #526171; padding: 4px; }
+            QMenu::item { padding: 7px 28px 7px 12px; border: 1px solid transparent; border-radius: 3px; }
+            QMenu::item:selected:enabled { background: #355970; color: #ffffff; border-color: #5bc9ff; }
+            QMenu::item:disabled { color: #78838f; }
+            QMenu::separator { height: 1px; background: #46515e; margin: 4px 8px; }
             QFrame#topBar { background: #222831; border-bottom: 1px solid #343d48; }
+            QFrame#topBar QLabel { background: transparent; }
+            QCheckBox#syncCheckbox { background: transparent; font-size: 13px; spacing: 10px; }
+            QCheckBox#syncCheckbox::indicator { width: 22px; height: 22px; }
             QFrame#sidePanel { background: #1d2229; border-right: 1px solid #343d48; }
-            QLabel#appTitle { font-size: 20px; font-weight: 600; }
+            QLabel#appTitle { font-size: 24px; font-weight: 600; }
+            QFrame#topBar QLabel#muted { font-size: 14px; }
             QLabel#setTitle { font-size: 22px; font-weight: 600; }
             QLabel#muted { color: #9da9b7; }
+            QLabel#perforceConnection { background: transparent; color: #9da9b7; font-size: 11px; padding: 3px; }
             QLabel#sectionLabel { color: #8f9ba8; font-size: 11px; font-weight: 600; letter-spacing: 1px; }
             QLabel#summary { color: #b8c5d2; padding: 7px 10px; background: #232a33; border: 1px solid #38424e; border-radius: 5px; }
             QLabel#detailPanel { background: #222831; border: 1px solid #38424e; border-radius: 6px; padding: 9px; }
@@ -769,12 +935,58 @@ class UdimBuilderWindow(QMainWindow):
             QToolButton[tileState='deprecated'] { border: 3px solid #ff79b8; color: #ffb3d2; }
             QToolButton[dropTarget='true'] { border: 3px solid #5bc9ff; background: #344d60; }
             QTreeWidget { background: #1d2229; border: 1px solid #343d48; alternate-background-color: #20262e; }
+            QLabel#validationMessage { background: transparent; color: #b8c5d2; }
             QHeaderView::section { background: #272e37; color: #aeb8c4; border: 0; border-right: 1px solid #39434f; padding: 5px; }
             QProgressBar { border: 1px solid #38424e; border-radius: 4px; text-align: center; background: #20262d; }
             QProgressBar::chunk { background: #5bc9ff; }
             QSplitter::handle { background: #343d48; }
             """
         )
+
+    @Slot()
+    def check_perforce_setup(self) -> None:
+        try:
+            result = ensure_perforce_config()
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            self.perforce_connection_label.setText("Perforce setup needs attention.")
+            self.perforce_connection_label.setToolTip(str(exc))
+            self.statusBar().showMessage("Perforce setup needs attention. Use the Perforce setup button at bottom left.")
+            self.statusBar().setToolTip(str(exc))
+            return
+        self.show_perforce_config_result(result)
+
+    def show_perforce_config_result(self, result) -> None:
+        self.perforce_connection_label.setText(
+            f"Workspace: {result.settings['P4CLIENT']}\n"
+            f"Stream: {result.stream or 'Classic workspace'}\n"
+            f"Server: {result.settings['P4PORT']}"
+        )
+        self.perforce_connection_label.setToolTip(
+            f"User: {result.settings['P4USER']}\nConfig: {result.config_path}"
+        )
+        action = "Updated" if result.updated_paths else "Verified"
+        self.statusBar().showMessage(
+            f"{action} Perforce workspace {result.settings['P4CLIENT']} — {result.config_path}", 15000,
+        )
+        self.statusBar().setToolTip(str(result.config_path))
+
+    @Slot()
+    def open_perforce_setup(self) -> None:
+        if self.worker_thread is not None:
+            QMessageBox.information(self, "Operation in progress", "Wait for the current operation to finish before changing Perforce setup.")
+            return
+        try:
+            dialog = PerforceSetupDialog(self)
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self, "Perforce setup unavailable", str(exc))
+            return
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.show_perforce_config_result(dialog.config_result)
+            QMessageBox.information(
+                self, "Perforce setup ready",
+                f"Workspace: {dialog.config_result.settings['P4CLIENT']}\n"
+                f"Local config: {dialog.config_result.config_path}",
+            )
 
     @Slot()
     def refresh_plans(self) -> None:
@@ -791,7 +1003,7 @@ class UdimBuilderWindow(QMainWindow):
             self.thumbnail_worker.cancelled = True
         self.thumbnail_cache.clear()
         self.thumbnail_pending = {
-            str(source) for plan in self.plans for tile in plan.tiles for channel in CHANNELS
+            str(source) for plan in self.plans for tile in plan.tiles for channel in PREVIEW_CHANNELS
             if (source := tile.preview_source(channel)) and source.is_file()
         }
         self.set_list.clear()
@@ -866,7 +1078,7 @@ class UdimBuilderWindow(QMainWindow):
 
     def queue_plan_thumbnails(self, plan: SetPlan) -> None:
         for tile in plan.tiles:
-            for channel in CHANNELS:
+            for channel in PREVIEW_CHANNELS:
                 source = tile.preview_source(channel)
                 if source and source.is_file() and str(source) not in self.thumbnail_cache:
                     self.thumbnail_pending.add(str(source))
@@ -945,6 +1157,8 @@ class UdimBuilderWindow(QMainWindow):
 
     def set_channel(self, channel: str) -> None:
         self.current_channel = channel
+        for button in self.channel_group.buttons():
+            button.setChecked(button.property("previewChannel") == channel)
         self.render_tiles()
         self.update_detail()
 
@@ -1191,7 +1405,7 @@ class UdimBuilderWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         if self.worker_thread is not None:
-            QMessageBox.information(self, "Build in progress", "Wait for the current UDIM build to finish before closing.")
+            QMessageBox.information(self, "Operation in progress", "Wait for the current build to finish before closing.")
             event.ignore()
             return
         if self.draft_textures is not None:
@@ -1235,7 +1449,7 @@ class UdimBuilderWindow(QMainWindow):
 
         self.set_title.setText((plan.set_name or plan.config_path.stem) + (" *" if self.draft_textures is not None else ""))
         self.path_label.setText(f"{plan.original_files_path}  ->  {plan.udim_files_path}")
-        expected = len(plan.tiles) * len(CHANNELS)
+        expected = len(plan.tiles) * len(BUILD_CHANNELS)
         self.summary_label.setText(
             f"{len(plan.tiles)} tiles  |  {expected} maps  |  {plan.existing_output_count} existing  |  "
             f"{plan.error_count} errors  |  {plan.warning_count} warnings"
@@ -1255,6 +1469,7 @@ class UdimBuilderWindow(QMainWindow):
             item = self.preview_grid.takeAt(0)
             widget = item.widget()
             if widget:
+                widget.hide()
                 widget.deleteLater()
 
     def render_tiles(self) -> None:
@@ -1267,6 +1482,10 @@ class UdimBuilderWindow(QMainWindow):
 
         selected_udim = self.current_tile.udim if self.current_tile else None
         self.current_tile = next((tile for tile in plan.tiles if tile.udim == selected_udim), None)
+        reference_tile = next(
+            (tile for tile in plan.tiles if not tile.deprecated and self.current_channel in tile.png_info), None
+        )
+        reference_depth = reference_tile.png_info[self.current_channel].bit_depth if reference_tile else None
 
         max_v = max((tile.udim - 1001) // 10 for tile in plan.tiles)
         self.preview_grid.addWidget(QLabel("V / U"), 0, 0, alignment=Qt.AlignCenter)
@@ -1287,12 +1506,21 @@ class UdimBuilderWindow(QMainWindow):
             v = offset // 10
             row = max_v - v + 1
             preview_source = tile.preview_source(self.current_channel)
+            bit_depth_badge = None
+            if not tile.deprecated:
+                info = tile.png_info.get(self.current_channel)
+                if info:
+                    if tile is reference_tile:
+                        bit_depth_badge = (f"{info.bit_depth}-bit\nREF", "#70d5a7")
+                    elif info.bit_depth == 16 or (reference_depth is not None and info.bit_depth != reference_depth):
+                        bit_depth_badge = (f"{info.bit_depth}-bit\nERROR", "#ff8585")
             button = TileButton(
                 tile,
                 self.current_channel,
                 thumbnail=self.thumbnail_cache.get(str(preview_source)),
                 editable=self.worker_thread is None,
                 show_resolution=self.resolution_audit_button.isChecked(),
+                bit_depth_badge=bit_depth_badge,
             )
             button.clicked.connect(lambda checked=False, selected=tile: self.select_tile(selected))
             button.tile_moved.connect(self.move_tile)
@@ -1312,6 +1540,7 @@ class UdimBuilderWindow(QMainWindow):
         self.current_tile = tile
         self.update_detail()
         self.update_tile_controls()
+
 
     def choose_image_editor(self) -> Path | None:
         current = str(self.editor_settings.value("image_editor_executable", "") or "")
@@ -1391,7 +1620,7 @@ class UdimBuilderWindow(QMainWindow):
             self.detail_label.setText("Select a tile to inspect its source and destination.")
             return
         source = tile.original_source(self.current_channel)
-        target = tile.targets[self.current_channel]
+        target = tile.targets.get(self.current_channel)
         info = tile.original_info(self.current_channel)
         metadata = ""
         if info:
@@ -1399,8 +1628,8 @@ class UdimBuilderWindow(QMainWindow):
         self.detail_label.setText(
             f"{tile.texture_name}  |  UDIM {tile.udim}  |  {self.current_channel}{metadata}\n"
             f"{source or 'Missing original source'}\n"
-            + (f"Build source: {tile.sources[self.current_channel]}\n" if tile.deprecated else "")
-            + f"-> {target}"
+            + (f"Build source: {tile.sources[self.current_channel]}\n" if tile.deprecated and self.current_channel in BUILD_CHANNELS else "")
+            + (f"-> {target}" if target else "No output configured.")
         )
 
     def render_diagnostics(self) -> None:
@@ -1410,7 +1639,8 @@ class UdimBuilderWindow(QMainWindow):
             return
         if not plan.diagnostics:
             item = QTreeWidgetItem(["READY", "", "All source maps passed validation."])
-            item.setForeground(0, QColor("#70d5a7"))
+            for column in range(3):
+                item.setForeground(column, QColor("#70d5a7"))
             self.diagnostics_tree.addTopLevelItem(item)
             return
         for diagnostic in plan.diagnostics:
@@ -1418,11 +1648,120 @@ class UdimBuilderWindow(QMainWindow):
             if diagnostic.channel:
                 tile = f"{tile} [{diagnostic.channel}]"
             item = QTreeWidgetItem([diagnostic.severity.upper(), tile, diagnostic.message])
-            color = QColor("#ff8585") if diagnostic.severity == "error" else QColor("#f1c46f")
-            item.setForeground(0, color)
+            for column in range(3):
+                item.setForeground(column, QColor("#b8c5d2"))
+            if diagnostic.severity == "error":
+                item.setForeground(0, QColor("#ff8585"))
+                item.setForeground(1, QColor("#ff8585"))
             if diagnostic.path:
                 item.setToolTip(2, str(diagnostic.path))
             self.diagnostics_tree.addTopLevelItem(item)
+            if diagnostic.channel in BUILD_CHANNELS:
+                channel = diagnostic.channel
+                color = "#ff8585" if diagnostic.severity == "error" else "#b8c5d2"
+                tile_html = escape(diagnostic.texture_name or "")
+                target = next((tile for tile in plan.tiles if tile.texture_name == diagnostic.texture_name), None)
+                if target:
+                    tile_html = (
+                        f'<a href="tile/{channel}/{target.udim}" style="color:{color};text-decoration:none">'
+                        f'{tile_html}</a>'
+                    )
+                channel_html = (
+                    f'<a href="channel/{channel}" style="color:{color};text-decoration:none">[{channel}]</a>'
+                )
+                item.setText(1, "")
+                self.diagnostics_tree.setItemWidget(
+                    item, 1, self._validation_link_label(f"{tile_html} {channel_html}".strip()),
+                )
+            if diagnostic.code == "bit_depth_mismatch" and diagnostic.channel:
+                item.setText(2, "")
+                message = self._validation_link_label(
+                    self._bit_depth_message_html(plan, diagnostic.channel, diagnostic.message),
+                )
+                if diagnostic.path:
+                    message.setToolTip(str(diagnostic.path))
+                self.diagnostics_tree.setItemWidget(item, 2, message)
+
+    def _validation_link_label(self, html: str) -> QLabel:
+        label = QLabel(html)
+        label.setObjectName("validationMessage")
+        label.setTextFormat(Qt.TextFormat.RichText)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
+        label.setOpenExternalLinks(False)
+        label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        label.linkActivated.connect(self.navigate_validation_link)
+        label.setToolTip("Click a tile to select it in the preview; click a channel to switch views.")
+        return label
+
+    @Slot(str)
+    def navigate_validation_link(self, link: str) -> None:
+        parts = link.split("/")
+        if len(parts) < 2 or parts[1] not in BUILD_CHANNELS:
+            return
+        if parts[0] == "tile" and len(parts) == 3:
+            plan = self.shown_plan()
+            if not plan or not parts[2].isdigit():
+                return
+            tile = next((tile for tile in plan.tiles if tile.udim == int(parts[2])), None)
+            if tile is None:
+                return
+            self.select_tile(tile)
+        elif parts[0] != "channel" or len(parts) != 2:
+            return
+        self.set_channel(parts[1])
+        QTimer.singleShot(0, self.reveal_selected_tile)
+
+    @Slot()
+    def reveal_selected_tile(self) -> None:
+        if self.closing or self.current_tile is None:
+            return
+        # Newly added children are normally shown later. Include them in the
+        # layout before updating the content size and scrollbar ranges.
+        for index in range(self.preview_grid.count()):
+            widget = self.preview_grid.itemAt(index).widget()
+            if widget:
+                widget.show()
+        self.preview_grid.activate()
+        self.preview_scroll.setWidgetResizable(True)
+        self.preview_grid.activate()
+        for index in range(self.preview_grid.count()):
+            button = self.preview_grid.itemAt(index).widget()
+            if isinstance(button, TileButton) and button.tile is self.current_tile:
+                button.setChecked(True)
+                button.setFocus(Qt.FocusReason.OtherFocusReason)
+                self.preview_scroll.ensureWidgetVisible(button, 20, 20)
+                break
+
+    @staticmethod
+    def _bit_depth_message_html(plan: SetPlan, channel: str, message: str) -> str:
+        reference = next((tile for tile in plan.tiles if not tile.deprecated and channel in tile.png_info), None)
+        if reference is None:
+            return escape(message)
+        depth = reference.png_info[channel].bit_depth
+        phrases = [(f"(UDIM {reference.udim}, {reference.texture_name}, {depth}-bit)", "#70d5a7", reference.udim)]
+        phrases.extend(
+            (f"{tile.texture_name} ({tile.udim}, {tile.png_info[channel].bit_depth}-bit)", "#ff8585", tile.udim)
+            for tile in plan.tiles
+            if tile is not reference and channel in tile.png_info and tile.png_info[channel].bit_depth != depth
+        )
+        spans = []
+        for phrase, color, udim in phrases:
+            start = message.find(phrase)
+            if start >= 0:
+                spans.append((start, start + len(phrase), color, udim))
+        parts = []
+        cursor = 0
+        for start, end, color, udim in sorted(spans):
+            if start < cursor:
+                continue
+            parts.append(escape(message[cursor:start]))
+            parts.append(
+                f'<a href="tile/{channel}/{udim}" style="color:{color};text-decoration:none">'
+                f'{escape(message[start:end])}</a>'
+            )
+            cursor = end
+        parts.append(escape(message[cursor:]))
+        return "".join(parts)
 
     @Slot()
     def open_output(self) -> None:
@@ -1442,6 +1781,7 @@ class UdimBuilderWindow(QMainWindow):
         if not self.current_plan or not self.current_plan.is_valid or self.worker_thread:
             return
         self.generate_button.setEnabled(False)
+        self.import_button.setEnabled(False)
         self.set_list.setEnabled(False)
         self.refresh_button.setEnabled(False)
         self.open_config_button.setEnabled(False)
@@ -1467,14 +1807,82 @@ class UdimBuilderWindow(QMainWindow):
         self.render_tiles()
         self.update_tile_controls()
 
+    @Slot()
+    def import_latest_build(self) -> None:
+        if not DEFAULT_MANIFEST_PATH.is_file():
+            QMessageBox.warning(self, "No UDIM build", "Generate a set before importing it into Unreal Editor.")
+            return
+        if self.worker_thread or self.pending_import_id:
+            return
+        content_dir = os.environ.get("UDIM_UNREAL_CONTENT_DIR", "").strip()
+        project_dir = Path(content_dir).resolve().parent if content_dir else None
+        listeners = find_unreal_import_listeners(DEFAULT_MANIFEST_PATH.parent, project_dir)
+        if not listeners:
+            QMessageBox.warning(
+                self, "Unreal Editor not connected",
+                "Open the Unreal Editor and use Tools > UDIM Tools > Open UDIM Builder once. "
+                "Then try Import latest build again.",
+            )
+            return
+        if len(listeners) > 1:
+            choices = [f"{listener.project_dir} (Editor PID {listener.pid})" for listener in listeners]
+            choice, accepted = QInputDialog.getItem(self, "Choose Unreal Editor", "Import into:", choices, 0, False)
+            if not accepted:
+                return
+            listener = listeners[choices.index(choice)]
+        else:
+            listener = listeners[0]
+        try:
+            self.pending_import_id = queue_unreal_import(DEFAULT_MANIFEST_PATH.parent, listener)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Could not request UDIM import", str(exc))
+            return
+        self.import_requested_at = time.monotonic()
+        self.import_button.setEnabled(False)
+        self.statusBar().showMessage("Import requested in Unreal Editor. Check Unreal for progress.")
+        self.import_poll_timer.start()
+
+    @Slot()
+    def poll_unreal_import(self) -> None:
+        if not self.pending_import_id:
+            self.import_poll_timer.stop()
+            return
+        result_path = DEFAULT_MANIFEST_PATH.parent / f"UDIMImportResult.{self.pending_import_id}.json"
+        if result_path.is_file():
+            try:
+                result = json.loads(result_path.read_text(encoding="utf-8"))
+                if result.get("request_id") != self.pending_import_id:
+                    raise ValueError("Unreal Editor returned the wrong import request ID.")
+                success = bool(result.get("success"))
+                detail = str(result.get("message", ""))
+            except (OSError, ValueError, TypeError) as exc:
+                success, detail = False, f"Could not read the Unreal import result: {exc}"
+            result_path.unlink(missing_ok=True)
+            self.import_poll_timer.stop()
+            self.pending_import_id = None
+            self.import_button.setEnabled(self.worker_thread is None)
+            if success:
+                self.statusBar().showMessage("UDIM import finished in Unreal Editor.", 10000)
+            else:
+                QMessageBox.warning(self, "UDIM import failed", detail or "See Unreal Editor for details.")
+            return
+        if time.monotonic() - self.import_requested_at > 600:
+            self.import_poll_timer.stop()
+            self.pending_import_id = None
+            self.import_button.setEnabled(self.worker_thread is None)
+            QMessageBox.warning(self, "Unreal import still pending", "Unreal Editor has not replied. Check its import dialog and Output Log before retrying.")
+
     @Slot(object, object)
     def build_finished(self, result: BuildResult, manifest_path: Path) -> None:
         cleanup_warnings = [
             f"{item.message}\nFolder: {item.path}" for item in result.diagnostics
-            if item.code in ("stage_cleanup_failed", "stage_preserved")
+            if item.code in ("stage_cleanup_failed", "stage_preserved", "leftover_cleanup_failed")
         ]
         if result.success:
-            message = f"Generated {len(result.plan.tiles) * len(CHANNELS)} maps for {result.plan.set_name}.\n\nManifest:\n{manifest_path}"
+            message = f"Generated {len(result.plan.tiles) * len(BUILD_CHANNELS)} maps for {result.plan.set_name}.\n\nManifest:\n{manifest_path}"
+            removed = [item.message for item in result.diagnostics if item.code == "leftovers_removed"]
+            if removed:
+                message += "\n\n" + "\n".join(removed)
             if cleanup_warnings:
                 QMessageBox.warning(self, "UDIM build complete; cleanup needed", message + "\n\n" + "\n".join(cleanup_warnings))
             else:
@@ -1498,6 +1906,7 @@ class UdimBuilderWindow(QMainWindow):
         self.worker = None
         self.worker_thread = None
         self.progress.setVisible(False)
+        self.import_button.setEnabled(self.pending_import_id is None)
         self.render_plan()
 
 
@@ -1516,10 +1925,29 @@ def _set_dark_palette(app: QApplication) -> None:
 
 
 def run_ui() -> int:
-    app = QApplication.instance() or QApplication(sys.argv)
-    app.setApplicationName("UDIM Builder")
-    app.setStyle("Fusion")
-    _set_dark_palette(app)
-    window = UdimBuilderWindow()
-    window.show()
-    return app.exec()
+    log_path = SCRIPT_DIR / "Saved" / "UDIMBuilder-diagnostic.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8", buffering=1) as log, redirect_stderr(log):
+        print(f"\nUDIM Builder started {datetime.now().isoformat()}\nPython: {sys.version}", file=log)
+        faulthandler.enable(file=log, all_threads=True)
+
+        def log_qt_message(kind, context, message):
+            print(f"[Qt {kind.name}] {message}", file=log, flush=True)
+
+        previous_handler = qInstallMessageHandler(log_qt_message)
+        try:
+            app = QApplication.instance() or QApplication(sys.argv)
+            app.setApplicationName("UDIM Builder")
+            app.setStyle("Fusion")
+            _set_dark_palette(app)
+            window = UdimBuilderWindow()
+            window.show()
+            result = app.exec()
+            print(f"UDIM Builder exited normally: {result}", file=log)
+            return result
+        except BaseException:
+            traceback.print_exc(file=log)
+            raise
+        finally:
+            qInstallMessageHandler(previous_handler)
+            faulthandler.disable()

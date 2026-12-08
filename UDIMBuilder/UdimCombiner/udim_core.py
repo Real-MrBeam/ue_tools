@@ -7,15 +7,19 @@ import shutil
 import stat
 import struct
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable
+from uuid import uuid4
 
 
 SCRIPT_DIR = Path(__file__).parent.resolve()
 CONFIG_DIR = SCRIPT_DIR / "Configs"
 CHANNELS = ("C", "N", "ORS")
+BUILD_CHANNELS = CHANNELS
+PREVIEW_CHANNELS = BUILD_CHANNELS
 DEPRECATED_PNG_PATHS = {channel: SCRIPT_DIR / "Resources" / f"T_Deprecated_{channel}.png" for channel in CHANNELS}
 CONFIG_FIELD_KEYS = (
     "udim_set_name",
@@ -30,8 +34,64 @@ SCHEMA_VERSION = 1
 TOOL_VERSION = "2.0.0"
 DEFAULT_MANIFEST_NAME = "UDIMBuildManifest.json"
 DEFAULT_MANIFEST_PATH = SCRIPT_DIR / "Saved" / DEFAULT_MANIFEST_NAME
+IMPORT_BRIDGE_MAX_AGE_SECONDS = 5
 ASSET_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_]+$")
 SOURCE_TEXTURE_PATTERN = re.compile(r"^T_([A-Za-z0-9_]+)_(?:C|N|ORS)\.png$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class UnrealImportListener:
+    instance_id: str
+    project_dir: Path
+    pid: int
+
+
+def find_unreal_import_listeners(
+    saved_dir: Path, project_dir: Path | None = None, now: float | None = None,
+) -> list[UnrealImportListener]:
+    """Find running Unreal Editors listening for imports from this Builder."""
+    if not saved_dir.is_dir():
+        return []
+    now = time.time() if now is None else now
+    target = str(project_dir.resolve()).casefold() if project_dir else None
+    listeners = []
+    for path in saved_dir.glob("UDIMImportBridge.*.json"):
+        match = re.fullmatch(r"UDIMImportBridge\.([0-9a-f]{32})\.json", path.name)
+        if not match:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            project = Path(data["project_dir"]).resolve()
+            seen_at = float(data["seen_at"])
+            pid = int(data["pid"])
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        if data.get("instance_id") != match.group(1) or not 0 <= now - seen_at <= IMPORT_BRIDGE_MAX_AGE_SECONDS:
+            continue
+        if target and str(project).casefold() != target:
+            continue
+        listeners.append(UnrealImportListener(match.group(1), project, pid))
+    return sorted(listeners, key=lambda item: (str(item.project_dir).casefold(), item.pid))
+
+
+def queue_unreal_import(saved_dir: Path, listener: UnrealImportListener) -> str:
+    """Ask a live Editor to run its existing Import Latest UDIM Build action."""
+    if not re.fullmatch(r"[0-9a-f]{32}", listener.instance_id):
+        raise ValueError("Invalid Unreal Editor listener ID.")
+    request_path = saved_dir / f"UDIMImportRequest.{listener.instance_id}.json"
+    if request_path.exists():
+        raise FileExistsError("An Unreal import request is already pending.")
+    request_id = uuid4().hex
+    temp_path = saved_dir / f".{request_path.name}.{request_id}.tmp"
+    try:
+        temp_path.write_text(
+            json.dumps({"action": "import_latest_manifest", "request_id": request_id}) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temp_path, request_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+    return request_id
 
 
 @dataclass(frozen=True)
@@ -100,7 +160,7 @@ class TilePlan:
 
     def to_manifest(self) -> dict:
         channel_data = {}
-        for channel in CHANNELS:
+        for channel in self.targets:
             source = self.sources.get(channel)
             info = self.png_info.get(channel)
             channel_data[channel] = {
@@ -196,7 +256,7 @@ def unreal_destination_from_content_folder(content_dir: Path, folder: Path) -> s
 
 def default_unreal_assets(set_name: str) -> dict[str, str]:
     unreal_stem = set_name if set_name.casefold().endswith("_udim") else f"{set_name}_UDIM"
-    return {channel: f"T_{unreal_stem}_{channel}" for channel in CHANNELS}
+    return {channel: f"T_{unreal_stem}_{channel}" for channel in BUILD_CHANNELS}
 
 
 def reorder_texture_names(names: list[str], source_index: int, target_index: int) -> list[str]:
@@ -259,7 +319,7 @@ def load_config_fields(config_path: Path) -> tuple[dict[str, str], list[str], by
     fields = {key: directives.get(key.casefold(), "") for key in CONFIG_FIELD_KEYS}
     fields["deprecated_tiles"] = directives.get("deprecated_tiles", "")
     defaults = default_unreal_assets(fields["udim_set_name"] or "Unnamed")
-    for channel in CHANNELS:
+    for channel in BUILD_CHANNELS:
         key = f"unreal_asset_{channel}"
         fields[key] = fields[key] or defaults[channel]
     return fields, textures, original
@@ -275,7 +335,7 @@ def save_config_fields(config_path: Path, fields: dict[str, str], textures: list
         raise ValueError("Set name may contain only letters, numbers and underscores.")
     if not values["unreal_destination_path"].startswith("/Game/") or ".." in values["unreal_destination_path"]:
         raise ValueError("Unreal destination must be a package path below /Game/.")
-    for channel in CHANNELS:
+    for channel in BUILD_CHANNELS:
         if not ASSET_TOKEN_PATTERN.fullmatch(values[f"unreal_asset_{channel}".casefold()]):
             raise ValueError(f"Unreal asset name for {channel} may contain only letters, numbers and underscores.")
 
@@ -463,7 +523,7 @@ def build_plan(
     destination = directives.get("unreal_destination_path") or None
     unreal_assets = default_unreal_assets(set_name or "Unnamed")
 
-    for channel in CHANNELS:
+    for channel in BUILD_CHANNELS:
         override = directives.get(f"unreal_asset_{channel}".casefold())
         if override:
             unreal_assets[channel] = override
@@ -646,27 +706,30 @@ def build_plan(
                 channel, mismatches[0][0].sources[channel],
             ))
 
+
     if output_path and output_path.is_dir():
         expected_names = {target.name.casefold() for tile in plan.tiles for target in tile.targets.values()}
-        active_channels = "|".join(re.escape(channel) for channel in CHANNELS)
+        active_channels = "|".join(re.escape(channel) for channel in BUILD_CHANNELS)
         generated_pattern = re.compile(rf"^T_{re.escape(set_name)}_(?:{active_channels})\.\d{{4}}\.png$", re.IGNORECASE)
         for path in output_path.glob("*.png"):
             if path.name.casefold() in expected_names:
                 plan.existing_output_count += 1
             elif generated_pattern.fullmatch(path.name):
-                plan.unmanaged_outputs.append(path.resolve())
+                plan.unmanaged_outputs.append(path.absolute())
 
         if plan.unmanaged_outputs:
             plan.diagnostics.append(
                 Diagnostic(
                     "warning",
                     "unmanaged_outputs",
-                    f"Found {len(plan.unmanaged_outputs)} generated-looking files not owned by this build. They will not be deleted.",
+                    f"Found {len(plan.unmanaged_outputs)} leftover UDIM files for this set. They will be deleted after a successful build.",
                     path=output_path,
                 )
             )
 
     return plan
+
+
 
 
 def _p4_error_text(p4, fallback: str, exc: Exception | None = None) -> str:
@@ -680,30 +743,191 @@ def _p4_error_text(p4, fallback: str, exc: Exception | None = None) -> str:
     )
 
 
+@dataclass(frozen=True)
+class PerforceConfigResult:
+    config_path: Path
+    settings: dict[str, str]
+    updated_paths: tuple[Path, ...]
+    stream: str = ""
+
+
+def _perforce_config_filename() -> str:
+    from P4 import P4
+
+    if not os.environ.get("P4CONFIG"):
+        os.environ["P4CONFIG"] = P4().env("P4CONFIG") or ".p4config"
+    filename = os.environ["P4CONFIG"]
+    if filename in (".", "..") or not re.fullmatch(r'[^\\/:*?"<>|\r\n]+', filename):
+        raise ValueError("P4CONFIG must be a filename, such as .p4config, without a directory path.")
+    return filename
+
+
+def perforce_connection_defaults(directory: Path = SCRIPT_DIR) -> dict[str, str]:
+    """Read connection defaults in the Builder's directory, without connecting."""
+    from P4 import P4
+
+    _perforce_config_filename()
+    p4 = P4()
+    p4.cwd = str(directory.resolve())
+    return {"P4PORT": p4.port, "P4USER": p4.user, "P4CLIENT": p4.client}
+
+
+def _merge_perforce_config(original: bytes, settings: dict[str, str]) -> bytes:
+    text = original.decode("utf-8-sig")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    seen = set()
+    lines = []
+    for line in text.splitlines():
+        key = line.partition("=")[0].strip()
+        if key in settings:
+            if key not in seen:
+                lines.append(f"{key}={settings[key]}")
+                seen.add(key)
+        else:
+            lines.append(line)
+    lines.extend(f"{key}={value}" for key, value in settings.items() if key not in seen)
+    bom = b"\xef\xbb\xbf" if original.startswith(b"\xef\xbb\xbf") else b""
+    return bom + (newline.join(lines) + newline).encode("utf-8")
+
+
+def ensure_perforce_config(
+    directory: Path = SCRIPT_DIR, settings: dict[str, str] | None = None,
+) -> PerforceConfigResult:
+    """Validate the actual workspace, then repair its local connection config."""
+    try:
+        from P4 import P4, P4Exception
+    except ImportError as exc:
+        raise RuntimeError("P4Python is needed to check the Perforce connection.") from exc
+
+    directory = directory.resolve()
+    filename = _perforce_config_filename()
+    overrides = dict(settings or {})
+    for key, value in overrides.items():
+        if key not in ("P4PORT", "P4USER", "P4CLIENT") or not value.strip() or any(c in value for c in "\r\n\0"):
+            raise ValueError("Server, username and workspace must each contain one non-empty value.")
+    p4 = P4()
+    p4.cwd = str(directory)
+    p4.exception_level = 1
+    for key, value in overrides.items():
+        setattr(p4, {"P4PORT": "port", "P4USER": "user", "P4CLIENT": "client"}[key], value.strip())
+
+    def matching_root(spec) -> Path | None:
+        host = spec.get("Host", "")
+        if host and host.casefold() != p4.host.casefold():
+            return None
+        for value in [spec.get("Root", ""), *spec.get("AltRoots", [])]:
+            root = Path(value)
+            if value and root.is_absolute() and directory.is_relative_to(root.resolve()):
+                return root.resolve()
+        return None
+
+    try:
+        p4.connect()
+        spec = p4.fetch_client(p4.client)
+        root = matching_root(spec) if spec.get("Update") else None
+        if root is None and "P4CLIENT" not in overrides:
+            candidates = [
+                item for item in p4.run_clients("-u", p4.user)
+                if matching_root(item) is not None
+            ]
+            if len(candidates) == 1:
+                p4.client = candidates[0]["client"]
+                spec = p4.fetch_client(p4.client)
+                root = matching_root(spec)
+        if root is None:
+            raise RuntimeError(
+                f"Workspace {p4.client!r} does not identify a workspace on this computer containing {directory}. "
+                "Choose the Art-source workspace in Perforce setup."
+            )
+        mapped = p4.run_where(str(directory / "UdimCombiner.py"))
+        if not any(isinstance(item, dict) and "unmap" not in item and item.get("depotFile") for item in mapped):
+            raise RuntimeError(f"Workspace {p4.client!r} does not map the UDIM Builder folder.")
+        verified = {"P4PORT": p4.port, "P4USER": p4.user, "P4CLIENT": p4.client}
+    except P4Exception as exc:
+        raise RuntimeError(_p4_error_text(p4, "Could not verify the Perforce workspace.", exc)) from exc
+    finally:
+        if p4.connected():
+            p4.disconnect()
+
+    config_path = root / filename
+    # A more specific file can override the root config. Repair its connection
+    # keys too, while preserving its other settings and leaving parent workspaces alone.
+    paths = [config_path]
+    for parent in (directory, *directory.parents):
+        if parent == root:
+            break
+        nested = parent / filename
+        if nested.is_file():
+            paths.append(nested)
+    changes = []
+    for path in paths:
+        original = path.read_bytes() if path.exists() else None
+        updated = _merge_perforce_config(original or b"", verified)
+        if original == updated:
+            continue
+        if path.exists() and not path.stat().st_mode & stat.S_IWRITE:
+            raise PermissionError(f"{path} is read-only. Make the local Perforce config writable before repairing it.")
+        changes.append((path, original, updated))
+
+    written = []
+    try:
+        for path, original, updated in changes:
+            if (path.read_bytes() if path.exists() else None) != original:
+                raise RuntimeError(f"{path} changed during the connection check. Try again.")
+            descriptor, temporary = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=path.parent)
+            try:
+                with os.fdopen(descriptor, "wb") as output:
+                    output.write(updated)
+                os.replace(temporary, path)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+            written.append((path, original))
+    except Exception:
+        for path, original in reversed(written):
+            if original is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(original)
+        raise
+    return PerforceConfigResult(config_path, verified, tuple(path for path, _, _ in changes), spec.get("Stream", ""))
+
+
 def checkout_file_for_edit(
     path: Path,
     confirm_checkout: Callable[[Path], bool] | None = None,
     confirm_untracked: Callable[[Path], bool] | None = None,
+    *, check_missing: bool = False,
 ) -> bool:
     """Open a tracked file only when no other workspace has it open; return False if declined."""
     path = Path(path).resolve()
-    if not path.is_file():
+    if not path.is_file() and not check_missing:
         return True  # New files are added through the normal artist reconcile workflow.
     try:
         from P4 import P4, P4Exception
     except ImportError as exc:
         raise RuntimeError("P4Python is needed to check out this file before editing.") from exc
 
+    if not os.environ.get("P4CONFIG"):
+        os.environ["P4CONFIG"] = ".p4config"
     p4 = P4()
     p4.cwd = str(path.parent)
     p4.exception_level = 1
-    if not os.environ.get("P4CONFIG"):
-        os.environ["P4CONFIG"] = ".p4config"
     try:
         p4.connect()
         fstat = p4.run_fstat(str(path))
         if not fstat or "depotFile" not in fstat[0]:
+            if check_missing:
+                opened = p4.run_opened("-a", str(path))
+                other_opened = [
+                    item for item in opened
+                    if not (p4.user and p4.client and item.get("user") == p4.user and item.get("client") == p4.client)
+                ]
+                if other_opened:
+                    owners = ", ".join(sorted({f"{item.get('user', '?')}@{item.get('client', '?')}" for item in other_opened}))
+                    raise RuntimeError(f"{path.name} is open in Perforce by {owners}.")
             return confirm_untracked(path) if confirm_untracked else True
+        if check_missing and not path.is_file():
+            raise RuntimeError(f"{path.name} already exists in Perforce. Get Latest in P4V before replacing it.")
         opened = p4.run_opened("-a", fstat[0]["depotFile"])
         other_opened = [
             item for item in opened
@@ -738,11 +962,11 @@ def ensure_config_exclusive_open(path: Path) -> bool:
     except ImportError:
         return False
 
+    if not os.environ.get("P4CONFIG"):
+        os.environ["P4CONFIG"] = ".p4config"
     p4 = P4()
     p4.cwd = str(path.parent)
     p4.exception_level = 1
-    if not os.environ.get("P4CONFIG"):
-        os.environ["P4CONFIG"] = ".p4config"
     try:
         try:
             p4.connect()
@@ -766,9 +990,14 @@ def ensure_config_exclusive_open(path: Path) -> bool:
             p4.disconnect()
 
 
+
+
 def sync_plan_sources(plan: SetPlan) -> list[Diagnostic]:
     diagnostics: list[Diagnostic] = []
-    local_sources = {str(source) for tile in plan.tiles if not tile.deprecated for source in tile.sources.values() if source}
+    local_sources = {
+        str(source) for tile in plan.tiles if not tile.deprecated
+        for source in tile.sources.values() if source
+    }
     missing_names = {
         f"T_{item.texture_name}_{item.channel}.png" for item in plan.diagnostics
         if item.code == "source_missing" and item.texture_name and item.channel
@@ -787,12 +1016,12 @@ def sync_plan_sources(plan: SetPlan) -> list[Diagnostic]:
             )
         ]
 
+    if not os.environ.get("P4CONFIG"):
+        os.environ["P4CONFIG"] = ".p4config"
     p4 = P4()
     p4.cwd = str(SCRIPT_DIR)
     # Normal responses such as "file(s) up-to-date" are P4 warnings, not sync failures.
     p4.exception_level = 1
-    if not os.environ.get("P4CONFIG"):
-        os.environ["P4CONFIG"] = ".p4config"
 
     try:
         p4.connect()
@@ -909,6 +1138,61 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
     os.replace(temp_path, path)
 
 
+def _retry_readonly_stage_cleanup(function, path, exc_info) -> None:
+    """Retry deleting read-only temporary files; preserve other cleanup errors."""
+    error = exc_info[1]
+    if function not in (os.unlink, os.remove) or not isinstance(error, PermissionError):
+        raise error
+    mode = os.lstat(path).st_mode
+    if not stat.S_ISREG(mode) or mode & stat.S_IWRITE:
+        raise error
+    os.chmod(path, mode | stat.S_IWRITE)
+    function(path)
+
+
+def _cleanup_leftover_outputs(plan: SetPlan, diagnostics: list[Diagnostic]) -> None:
+    if not plan.unmanaged_outputs:
+        return
+    output_path = plan.udim_files_path.resolve()
+    expected = {target.resolve() for tile in plan.tiles for target in tile.targets.values()}
+    sources = {
+        source.resolve() for tile in plan.tiles
+        for source in (*tile.sources.values(), *tile.original_sources.values()) if source is not None
+    }
+    channels = "|".join(re.escape(channel) for channel in BUILD_CHANNELS)
+    pattern = re.compile(rf"^T_{re.escape(plan.set_name)}_(?:{channels})\.\d{{4}}\.png$", re.IGNORECASE)
+    remaining = []
+    removed = 0
+    diagnostics[:] = [item for item in diagnostics if item.code != "unmanaged_outputs"]
+    for path in plan.unmanaged_outputs:
+        try:
+            if (path.parent.resolve() != output_path or not pattern.fullmatch(path.name)
+                    or path.is_symlink() or path.resolve() in expected | sources):
+                raise OSError("Refused cleanup: file is not a safe leftover output for this set")
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(mode):
+                raise OSError("Refused cleanup: not a regular file")
+            try:
+                path.unlink()
+            except PermissionError as exc:
+                _retry_readonly_stage_cleanup(os.unlink, path, (type(exc), exc, None))
+            removed += 1
+        except OSError as exc:
+            remaining.append(path)
+            diagnostics.append(Diagnostic(
+                "warning", "leftover_cleanup_failed",
+                f"Could not delete leftover UDIM file {path.name}: {exc}", path=path,
+            ))
+    plan.unmanaged_outputs = remaining
+    if removed:
+        diagnostics.append(Diagnostic(
+            "info", "leftovers_removed", f"Deleted {removed} leftover UDIM file(s) for this set.", path=output_path,
+        ))
+
+
 def execute_plan(plan: SetPlan) -> BuildResult:
     diagnostics = list(plan.diagnostics)
     if not plan.is_valid or not plan.udim_files_path:
@@ -923,7 +1207,7 @@ def execute_plan(plan: SetPlan) -> BuildResult:
     rollback_incomplete = False
     try:
         for tile in plan.tiles:
-            for channel in CHANNELS:
+            for channel in BUILD_CHANNELS:
                 source = tile.sources[channel]
                 if source is None:
                     raise RuntimeError(f"Missing validated source for {tile.texture_name} {channel}")
@@ -944,6 +1228,7 @@ def execute_plan(plan: SetPlan) -> BuildResult:
             os.replace(staged_file, final_file)
             installed.append(final_file)
 
+        _cleanup_leftover_outputs(plan, diagnostics)
         return BuildResult(plan, True, "built", diagnostics)
     except Exception as exc:
         diagnostics.append(Diagnostic("error", "build_failed", f"Build failed; output rollback was attempted: {exc}", path=output_path))
@@ -976,7 +1261,7 @@ def execute_plan(plan: SetPlan) -> BuildResult:
             ))
         else:
             try:
-                shutil.rmtree(stage_path)
+                shutil.rmtree(stage_path, onerror=_retry_readonly_stage_cleanup)
             except OSError as exc:
                 diagnostics.append(Diagnostic(
                     "warning", "stage_cleanup_failed",

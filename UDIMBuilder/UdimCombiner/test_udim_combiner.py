@@ -10,6 +10,18 @@ import UdimCombiner as combiner
 
 
 class RequirementsTests(unittest.TestCase):
+    def test_headless_local_build_needs_no_external_packages(self) -> None:
+        with patch.object(combiner, "_package_ready") as probe, \
+                patch.object(combiner.subprocess, "run") as install:
+            self.assertTrue(combiner._ensure_requirements(ui=False, sync=False))
+        probe.assert_not_called()
+        install.assert_not_called()
+
+    def test_ui_checks_only_ui_and_perforce_packages(self) -> None:
+        with patch.object(combiner, "_package_ready", return_value=True) as probe:
+            self.assertTrue(combiner._ensure_requirements(ui=True, sync=False))
+        self.assertEqual([call.args[0] for call in probe.call_args_list], ["P4Python", "PySide6"])
+
     def test_present_packages_do_not_trigger_install(self) -> None:
         with patch.object(combiner, "_package_ready", return_value=True), \
                 patch.object(combiner.subprocess, "run") as install:

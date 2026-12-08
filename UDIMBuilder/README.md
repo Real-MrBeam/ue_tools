@@ -1,40 +1,46 @@
-# UDIM Builder - Python / PySide6
-### UE 5
+# UDIM Builder
 
-A standalone tool that turns a folder of per-asset textures into UDIM tile sets for Unreal, with an Unreal-side menu to import the result.
+A standalone Windows tool for preparing Color, Normal and ORS UDIM textures, with an optional Unreal Editor importer. Each project can have its own copy and texture sets.
 
-It validates the source PNGs, previews the tile layout before anything is generated, writes the Unreal-facing PNGs, and leaves a manifest the editor importer reads. Perforce support is built in: it syncs sources before a build and checks out the files it needs to change.
+> Most of this tool's code was written with an AI assistant.
 
-![image](../readme/udimBuilder.png)
+## Setup
 
-> Most of this tool's code was written with an AI assistant. If that is something you would rather avoid, this is your heads-up before you use it.
+1. Install Python 3.10 or newer and make sure `python` is available on PATH.
+2. Keep the whole `UdimCombiner` folder together. Run `UdimCombiner.bat`; it installs missing PySide6 and P4Python requirements automatically.
+3. For Unreal integration, copy `Python/UDIMTool.py` and `Python/UDIMPipeline.py` into your project's `Content/Python`. Enable Python Editor Script Plugin and Editor Scripting Utilities, and add `UDIMTool.py` to the Python startup scripts in Project Settings. The importer uses Unreal's Interchange system.
+4. Restart the editor. Open **Tools > UDIM Tools > Open UDIM Builder** and select this copy's `UdimCombiner.bat` when asked.
 
-## Requirements
-- Python 3 on `PATH`, with PySide6 for the UI and P4Python for the Perforce integration.
-- `UdimCombiner.bat` installs both if they are missing, or install them yourself with `python -m pip install -r UdimCombiner/requirements.txt`.
+The Unreal scripts store their settings in the project's local `Saved/Config/Python/UDIMSettings.ini`. If this project was already configured for another Builder, update its `UDIMScriptPath` to this copy before launching it. Unreal uses external Python and performs the same requirement checks as the standalone launch.
 
-## Install
-- **The builder:** copy `UdimCombiner` anywhere on disk. It runs on its own and does not need Unreal.
-- **The Unreal menu:** copy `Python/UDIMTool.py` and `Python/UDIMPipeline.py` into your project's `Content/Python`, and add `UDIMTool.py` as a startup script in **Project Settings > Plugins > Python**.
+## First texture set
 
-The first Unreal action that needs the builder asks you to locate `UdimCombiner.bat`, and remembers it in `Saved/Config/Python/UDIMSettings.ini`.
+1. Click **New**, name the set and select its source folder. The Builder scans for `T_<name>_C.png`, `T_<name>_N.png` and `T_<name>_ORS.png`.
+2. Choose an output folder. Set the Unreal destination and asset names in the separate importer settings.
+3. Drag thumbnails to arrange tiles. Add, replace, remove or mark tiles deprecated, then save your changes.
+4. Check validation and **Generate selected set**.
+5. With the matching Unreal project open, use the Builder's import button, or **Tools > UDIM Tools > Advanced > Import Latest UDIM Build**.
 
-## Usage
-Run `UdimCombiner.bat`, or from Unreal use **Tools > UDIM Tools > Open UDIM Builder**.
+**Advanced > Build and Import ALL UDIMs** builds every configured set and imports the successful ones. Import Latest reads your local build manifest.
 
-1. Select a texture set in the left panel.
-2. Check the Color, Normal and ORS thumbnails in their final UDIM positions. Drag a thumbnail onto another tile to move it, and the Color, Normal and ORS maps travel together.
-3. Resolve anything the validation panel flags as blocking. Green means ready, amber is a warning, red blocks the build.
-4. Generate the selected set.
-5. In Unreal, run **Tools > UDIM Tools > Import Latest UDIM Build**.
+The built-in **Resolution audit** button remains in the Builder. No project-specific C++ audit library is required.
 
-**Build and Import UDIMs** does steps 4 and 5 for every set at once.
+## Perforce and sharing
 
-Each channel takes its required 8- or 16-bit PNG depth from its first tile (UDIM 1001), and a later tile with a different depth blocks the build. Tiles you no longer ship can be marked deprecated, which swaps in the placeholder PNGs from `UdimCombiner/Resources`.
+Perforce safety checks are retained. Use **Perforce setup...** for your own server and art workspace. The sync checkbox controls whether generation gets the latest source PNGs; turn it off only when you want to generate from local files. Editing tracked set files still checks Perforce ownership.
 
-[Full documentation](UdimCombiner/README.md) covers the tile editing, the validation rules and the Perforce behaviour in more detail.
+Share the tool, its six `Resources` PNGs and your saved `Configs/*.txt` files. Configs contain tile order, deprecated tags, paths and import settings. A new project starts with an empty Configs folder.
+
+Keep `Saved/`, `__pycache__/` and temporary `.*-udim-*/` folders out of version control and distribution. The build manifest stays local. Use separate Builder copies and output folders for independent projects.
+
+[Artist guide](UdimCombiner/README.md)
 
 ## Tests
+
+From the package's root folder:
+
+```text
+python -B -m unittest discover -s UdimCombiner -p "test_*.py"
 ```
-python -m unittest discover UDIMBuilder/UdimCombiner -p "test_*.py"
-```
+
+The automated Unreal checks use a mock editor; verify imports in your project's Unreal version before team rollout.
