@@ -1,3 +1,8 @@
 .obsidian/
 __pycache__/
 *.pyc
+
+# UDIM Builder runtime output
+UDIMBuilder/UdimCombiner/Saved/
+UDIMBuilder/UdimCombiner/Examples/Generated/
+.*-udim-*/

@@ -2,6 +2,8 @@
 
 Run `UdimCombiner.bat` to preview, arrange and generate Color, Normal and ORS UDIM tiles. It installs the UI and Perforce packages if they are missing. The [Unreal setup](../README.md) is optional, and you can generate files without it.
 
+A small example set ships in `Examples/`, and its [guide](Examples/README.md) walks through generating it without a Perforce connection.
+
 ## Workflow
 
 1. Pick a texture set on the left. Green means ready, amber is a warning, red stops the build.

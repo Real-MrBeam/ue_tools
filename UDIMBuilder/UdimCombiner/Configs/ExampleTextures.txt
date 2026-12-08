@@ -1,0 +1,15 @@
+#udim_set_name: Example
+#original_files_path: ../Examples/SourceTextures
+#udim_files_path: ../Examples/Generated/UDIM_Example
+#unreal_destination_path: /Game/UDIMExamples
+#unreal_asset_C: T_Example_UDIM_C
+#unreal_asset_N: T_Example_UDIM_N
+#unreal_asset_ORS: T_Example_UDIM_ORS
+
+# These paths are relative to this config file.
+# Each name below groups its matching C, N and ORS maps into one tile.
+#textures_start
+Checker
+Stripes
+Dots
+#textures_end
